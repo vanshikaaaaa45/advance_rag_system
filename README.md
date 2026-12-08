@@ -29,9 +29,10 @@ This system builds:
 | Query handling      | Fixed pipeline     | LangGraph agent with routing                       |
 | Query improvement   | None               | HyDE query rewriting                               |
 | Self-correction     | None               | Self-RAG loop (re-retrieves if quality is low)     |
-| Hallucination check | None               | LLM-based grounding verification                   |
-| Observability       | None               | P50/P99 latency, route distribution, JSONL logging |
-| Sources             | Multiple formats   | PDF, URL, YouTube, CSV                             |
+| Evaluation & CI       | None               | Golden dataset, RAGAS + LLM-as-judge, pytest CI    |
+| Protocol / Tools    | None               | MCP Python SDK server & LangGraph tool discovery   |
+| Observability       | None               | P50/P99 latency, tokens, cost, LangSmith/Langfuse  |
+| Sources             | Multiple formats   | PDF, DOCX, TXT/MD, CSV, Excel, URL, YouTube        |
 
 ---
 
@@ -128,22 +129,29 @@ advanced-rag/
 │   │   ├── main.py          # FastAPI app, CORS, startup
 │   │   └── routes.py        # /query /ingest /metrics endpoints
 │   ├── ingestion/
-│   │   ├── loaders.py       # PDF, URL, YouTube, CSV loaders
-│   │   ├── chunker.py       # Recursive character text splitting
-│   │   ├── embedder.py      # sentence-transformers + ChromaDB
+│   │   ├── loaders.py       # PDF, DOCX, TXT/MD, CSV, Excel, URL, YouTube loaders
+│   │   ├── chunker.py       # Recursive splitting + normalized metadata
+│   │   ├── embedder.py      # sentence-transformers + ChromaDB + source mgmt
 │   │   └── pipeline.py      # Ingestion orchestrator
 │   ├── retrieval/
-│   │   ├── dense.py         # Vector similarity search
-│   │   ├── sparse.py        # BM25 keyword search
-│   │   ├── fusion.py        # Reciprocal Rank Fusion
-│   │   └── reranker.py      # Cross-encoder reranking
+│   │   ├── dense.py         # Vector similarity search + metadata filtering
+│   │   ├── sparse.py        # BM25 keyword search (regex tokenizer + filtering)
+│   │   ├── fusion.py        # Reciprocal Rank Fusion (top-15 candidate pool)
+│   │   ├── reranker.py      # Cross-encoder reranking (narrows to top-5)
+│   │   └── pipeline.py      # Configurable 4-mode retrieval orchestrator
 │   ├── agent/
-│   │   ├── graph.py         # LangGraph state graph
-│   │   ├── nodes.py         # Router, rewriter, grader, generator
-│   │   └── memory.py        # Conversation history
+│   │   ├── graph.py         # Stateful LangGraph workflow + MemorySaver
+│   │   ├── nodes.py         # Structured router, HyDE, batched grader, grounding check
+│   │   ├── schemas.py       # Pydantic v2 outputs (RouteDecision, BatchDocumentGrades, GroundingVerdict)
+│   │   └── memory.py        # Multi-turn conversation history injected into prompts
 │   ├── evaluation/
-│   │   └── logger.py        # Query logging, P50/P99 metrics
-│   ├── llm.py               # Groq/Ollama connector + RAG prompt
+│   │   ├── logger.py              # Query, token, cost, P50/P99 metrics
+│   │   ├── ragas_eval.py          # RAGAS + structured LLM-as-a-judge
+│   │   ├── retrieval_benchmark.py # 4-strategy retrieval comparison runner
+│   │   └── tracing.py             # LangSmith/Langfuse status & token helpers
+│   ├── mcp_server.py        # FastMCP stdio server (search, list_sources, chunks, metrics)
+│   ├── mcp_client.py        # MCP client wrapper (stdio + in-process sessions)
+│   ├── llm.py               # Groq/Ollama connector + budgeted context + citations
 │   └── config.py            # Central settings
 ├── frontend/
 │   └── app.py               # Streamlit chat + metrics dashboard
@@ -229,6 +237,29 @@ LLM_PROVIDER = "ollama"
 ```
 
 No internet connection required for any component.
+
+---
+
+## Running with Docker Compose
+
+```bash
+cp .env.example .env
+# Add GROQ_API_KEY in .env
+docker compose up --build
+```
+
+- Chat + Eval UI: http://localhost:8501
+- FastAPI Docs: http://localhost:8000/docs
+
+## Running Tests & Retrieval Benchmarks
+
+```bash
+# Full automated pytest suite (ingestion, retrieval, LangGraph, MCP, eval gates)
+python -m pytest -v tests/
+
+# 4-strategy retrieval benchmark over sample corpus
+python -m backend.evaluation.retrieval_benchmark --sample --top-k 2
+```
 
 ---
 

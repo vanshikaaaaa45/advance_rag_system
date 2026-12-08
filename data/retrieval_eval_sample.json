@@ -1,0 +1,33 @@
+[
+  {
+    "question": "What does ERR_GW_504 trigger when upstream latency exceeds 15000ms?",
+    "expected_source": "incident_runbook.txt",
+    "expected_terms": ["ERR_GW_504", "circuit-breaker", "llama-3.3-70b-versatile"]
+  },
+  {
+    "question": "How does the system handle paraphrased queries when exact keywords do not match?",
+    "expected_source": "rag_architecture.md",
+    "expected_terms": ["384-dimensional", "conceptual similarity"]
+  },
+  {
+    "question": "What exact error code is logged for Qdrant keyword matching examples?",
+    "expected_source": "rag_architecture.md",
+    "expected_terms": ["ERR_QDRANT_409", "BM25Okapi"]
+  },
+  {
+    "question": "How do we prevent duplicate vectors if ChromaDB ingestion is re-run?",
+    "expected_source": "incident_runbook.txt",
+    "expected_terms": ["deterministic chunk_id", "lock contention"]
+  },
+  {
+    "question": "Why does RRF keep 15 candidates before running the cross-encoder?",
+    "expected_source": "rag_architecture.md",
+    "expected_terms": ["top-15", "cross-encoder", "top-5"]
+  },
+  {
+    "question": "What security checks run on incoming prompts before calling an external LLM?",
+    "expected_source": "incident_runbook.txt",
+    "expected_terms": ["PII redaction", "prompt-injection", "HTTP 400"]
+  }
+]
+

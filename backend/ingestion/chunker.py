@@ -1,139 +1,106 @@
 """
-chunker.py — Document chunking strategies.
-
-WHY DO WE CHUNK AT ALL?
-LLMs have a context window limit (e.g. 8192 tokens for LLaMA 3).
-A PDF might be 50,000 tokens. We can't feed the whole thing to the LLM.
-
-So we:
-1. Split the document into small chunks (e.g. 512 characters each)
-2. Embed each chunk as a vector
-3. At query time, only retrieve the TOP 5 most relevant chunks
-4. Feed only those 5 chunks to the LLM
-
-This way we stay within the context window AND only send relevant info.
-
-WHY NOT JUST SPLIT AT FIXED SIZES?
-"Hello, my name is John. I work at" | "Anthropic as an engineer."
-Fixed splitting can cut sentences in half, losing meaning.
-
-BETTER APPROACH — RecursiveCharacterTextSplitter:
-Tries to split at natural boundaries in this order:
-1. Paragraph breaks (\n\n)
-2. Line breaks (\n)
-3. Sentences (. )
-4. Words ( )
-5. Characters (last resort)
-
-OVERLAP — WHY IS IT IMPORTANT?
-Chunk 1: "...the transformer uses attention mechanism to..."
-Chunk 2: "...weight different parts of the input sequence..."
-
-Without overlap: question about "attention mechanism" might only match
-chunk 1, missing the continuation in chunk 2.
-
-With overlap of 64 chars: chunk 2 starts with the end of chunk 1,
-so both chunks contain "attention mechanism" context.
+chunker.py — Document chunking and metadata normalization.
 """
 
-from langchain.text_splitter import RecursiveCharacterTextSplitter
-from langchain.schema import Document
-from loguru import logger
+from datetime import datetime, timezone
 import hashlib
 
-from backend.config import CHUNK_SIZE, CHUNK_OVERLAP
+from langchain.schema import Document
+from langchain.text_splitter import RecursiveCharacterTextSplitter
+from loguru import logger
+
+from backend.config import CHUNK_OVERLAP, CHUNK_SIZE
 
 
 class DocumentChunker:
     """
-    Splits documents into overlapping chunks for embedding.
-
-    We use RecursiveCharacterTextSplitter — LangChain's best general-purpose
-    splitter. It tries paragraph → sentence → word boundaries before
-    resorting to hard character cuts.
+    Splits documents into overlapping chunks and normalizes retrieval metadata.
     """
 
-    def __init__(self):
+    def __init__(
+        self,
+        chunk_size: int = CHUNK_SIZE,
+        chunk_overlap: int = CHUNK_OVERLAP,
+        min_chunk_chars: int = 20,
+    ):
+        self.chunk_size = chunk_size
+        self.chunk_overlap = chunk_overlap
+        self.min_chunk_chars = min_chunk_chars
         self.splitter = RecursiveCharacterTextSplitter(
-            chunk_size=CHUNK_SIZE,          # Max chars per chunk (512)
-            chunk_overlap=CHUNK_OVERLAP,    # Overlap between chunks (64)
-            length_function=len,            # Use character count, not token count
+            chunk_size=chunk_size,
+            chunk_overlap=chunk_overlap,
+            length_function=len,
             separators=[
-                "\n\n",   # Try paragraph breaks first
-                "\n",     # Then line breaks
-                ". ",     # Then sentence endings
+                "\n## ",
+                "\n### ",
+                "\n\n",
+                "\n",
+                ". ",
                 "! ",
                 "? ",
-                ", ",     # Then clauses
-                " ",      # Then words
-                "",       # Last resort: hard cut
-            ]
+                ", ",
+                " ",
+                "",
+            ],
         )
         logger.info(
-            f"Chunker initialized: size={CHUNK_SIZE}, overlap={CHUNK_OVERLAP}"
+            f"Chunker initialized: size={chunk_size}, overlap={chunk_overlap}"
         )
 
+    @staticmethod
+    def _build_doc_id(source: str) -> str:
+        return hashlib.sha256(source.encode("utf-8")).hexdigest()[:12]
+
+    @staticmethod
+    def _build_chunk_id(source: str, chunk_index: int, content: str) -> str:
+        payload = f"{source}:{chunk_index}:{content}"
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+
     def chunk(self, documents: list[Document]) -> list[Document]:
-        """
-        Split a list of documents into chunks.
-
-        Each chunk keeps the original document's metadata PLUS
-        we add a unique chunk_id (hash of content) for deduplication.
-
-        WHY HASH-BASED IDs?
-        If you ingest the same document twice, the chunks will have the
-        same hash → ChromaDB won't store duplicates.
-        Deterministic IDs also let us update specific chunks later.
-        """
+        """Split documents into chunks and enrich normalized metadata."""
         if not documents:
             logger.warning("No documents to chunk")
             return []
 
-        all_chunks = []
+        ingested_at = datetime.now(timezone.utc).isoformat()
+        all_chunks: list[Document] = []
 
         for doc in documents:
-            # Skip documents with very little content
-            if len(doc.page_content.strip()) < 50:
+            if len(doc.page_content.strip()) < self.min_chunk_chars:
                 continue
 
-            # Split this document into chunks
             chunks = self.splitter.split_documents([doc])
-
-            # Add chunk-level metadata
             for i, chunk in enumerate(chunks):
-                # Generate a unique ID from content hash
-                # sha256 of content → take first 16 chars → unique enough
-                chunk_id = hashlib.sha256(
-                    chunk.page_content.encode()
-                ).hexdigest()[:16]
+                source = str(chunk.metadata.get("source", "unknown"))
+                source_type = str(chunk.metadata.get("source_type", "unknown"))
+                doc_id = self._build_doc_id(source)
+                chunk_id = self._build_chunk_id(source, i, chunk.page_content)
 
-                chunk.metadata.update({
-                    "chunk_id": chunk_id,
-                    "chunk_index": i,
-                    "chunk_total": len(chunks),
-                    "char_count": len(chunk.page_content),
-                })
-
+                chunk.metadata.update(
+                    {
+                        "doc_id": doc_id,
+                        "chunk_id": chunk_id,
+                        "chunk_index": i,
+                        "chunk_total": len(chunks),
+                        "char_count": len(chunk.page_content),
+                        "word_count": len(chunk.page_content.split()),
+                        "source": source,
+                        "source_type": source_type,
+                        "ingested_at": ingested_at,
+                    }
+                )
             all_chunks.extend(chunks)
 
-        # Remove duplicate chunks (same content from re-ingestion)
         all_chunks = self._deduplicate(all_chunks)
-
         logger.info(
             f"Chunked {len(documents)} documents → {len(all_chunks)} chunks"
         )
         return all_chunks
 
     def _deduplicate(self, chunks: list[Document]) -> list[Document]:
-        """
-        Remove chunks with identical content.
-
-        Uses chunk_id (content hash) for deduplication.
-        This means re-ingesting the same document is safe — no duplicates
-        will be stored in the vector DB.
-        """
-        seen_ids = set()
-        unique_chunks = []
+        """Remove chunks with identical scoped chunk_ids."""
+        seen_ids: set[str] = set()
+        unique_chunks: list[Document] = []
 
         for chunk in chunks:
             chunk_id = chunk.metadata.get("chunk_id", "")

@@ -28,12 +28,15 @@ Loading the embedding model takes ~2 seconds.
 We use a singleton so it's loaded once and reused for every request.
 """
 
+import os
+from pathlib import Path
+from typing import Optional
+
 import chromadb
 from chromadb.config import Settings
 from langchain.schema import Document
 from langchain_community.embeddings import HuggingFaceEmbeddings
 from loguru import logger
-from typing import Optional
 
 from backend.config import (
     CHROMA_DIR,
@@ -51,49 +54,68 @@ class EmbeddingStore:
 
     _instance: Optional["EmbeddingStore"] = None
 
-    def __new__(cls):
+    def __new__(cls, persist_dir: Optional[Path] = None, collection_name: str = CHROMA_COLLECTION_NAME):
+        if persist_dir is not None:
+            instance = super().__new__(cls)
+            instance._initialized = False
+            return instance
         if cls._instance is None:
             cls._instance = super().__new__(cls)
             cls._instance._initialized = False
         return cls._instance
 
-    def __init__(self):
+    def __init__(self, persist_dir: Optional[Path] = None, collection_name: str = CHROMA_COLLECTION_NAME):
         if self._initialized:
             return
 
+        self._persist_dir = persist_dir or CHROMA_DIR
+        self._collection_name = collection_name
         logger.info("Initializing embedding model and ChromaDB...")
 
         # ── Load embedding model ──────────────────────────────────────────
-        # First call downloads model (~80MB) to ~/.cache/huggingface/
-        # Subsequent calls load from disk cache instantly.
-        self.embedding_model = HuggingFaceEmbeddings(
-            model_name=EMBEDDING_MODEL,
-            model_kwargs={"device": "cpu"},
-            encode_kwargs={
-                "normalize_embeddings": True,  # Normalize → cosine similarity works correctly
-                "batch_size": 32,
-            }
-        )
+        # Try cached local model first when offline to avoid slow network retries.
+        model_kwargs = {"device": "cpu"}
+        if os.getenv("HF_HUB_OFFLINE") == "1":
+            model_kwargs["local_files_only"] = True
+
+        try:
+            self.embedding_model = HuggingFaceEmbeddings(
+                model_name=EMBEDDING_MODEL,
+                model_kwargs=model_kwargs,
+                encode_kwargs={
+                    "normalize_embeddings": True,  # Normalize → cosine similarity works correctly
+                    "batch_size": 32,
+                }
+            )
+        except Exception:
+            self.embedding_model = HuggingFaceEmbeddings(
+                model_name=EMBEDDING_MODEL,
+                model_kwargs={"device": "cpu", "local_files_only": True},
+                encode_kwargs={
+                    "normalize_embeddings": True,
+                    "batch_size": 32,
+                }
+            )
         logger.info(f"Embedding model loaded: {EMBEDDING_MODEL}")
 
         # ── Set up ChromaDB ───────────────────────────────────────────────
         # PersistentClient saves to disk → data survives restarts
-        CHROMA_DIR.mkdir(parents=True, exist_ok=True)
+        self._persist_dir.mkdir(parents=True, exist_ok=True)
 
         self.chroma_client = chromadb.PersistentClient(
-            path=str(CHROMA_DIR),
+            path=str(self._persist_dir),
             settings=Settings(anonymized_telemetry=False)
         )
 
         # get_or_create: safe to call multiple times
         self.collection = self.chroma_client.get_or_create_collection(
-            name=CHROMA_COLLECTION_NAME,
+            name=self._collection_name,
             metadata={"hnsw:space": "cosine"}
         )
 
         self._initialized = True
         logger.info(
-            f"ChromaDB ready: '{CHROMA_COLLECTION_NAME}' "
+            f"ChromaDB ready: '{self._collection_name}' "
             f"with {self.collection.count()} existing chunks"
         )
 
@@ -137,36 +159,51 @@ class EmbeddingStore:
         )
         return len(chunks)
 
-    def similarity_search(self, query: str, k: int = TOP_K_DENSE) -> list[Document]:
+    @staticmethod
+    def _build_where(metadata_filter: Optional[dict]) -> Optional[dict]:
+        """Convert a flat key-value filter dict into a valid ChromaDB where filter."""
+        if not metadata_filter:
+            return None
+        cleaned = {k: v for k, v in metadata_filter.items() if v is not None and v != ""}
+        if not cleaned:
+            return None
+        if len(cleaned) == 1:
+            return cleaned
+        return {"$and": [{k: v} for k, v in cleaned.items()]}
+
+    def similarity_search(
+        self,
+        query: str,
+        k: int = TOP_K_DENSE,
+        metadata_filter: Optional[dict] = None,
+    ) -> list[Document]:
         """
         Semantic search: find K chunks most similar to the query.
-
-        HOW:
-        1. Embed query with same model used for indexing
-        2. ChromaDB computes cosine similarity vs all stored vectors
-        3. Returns top K sorted by similarity (highest first)
-
-        distance → score: score = 1 - distance
-        (ChromaDB returns distance where 0 = identical, 2 = opposite)
+        Supports optional metadata filtering (e.g. {"source_type": "pdf"}).
         """
         if self.collection.count() == 0:
             logger.warning("Collection empty — ingest documents first")
             return []
 
+        where = self._build_where(metadata_filter)
         query_embedding = self.embedding_model.embed_query(query)
 
-        results = self.collection.query(
-            query_embeddings=[query_embedding],
-            n_results=min(k, self.collection.count()),
-            include=["documents", "metadatas", "distances"]
-        )
+        query_kwargs = {
+            "query_embeddings": [query_embedding],
+            "n_results": min(k, self.collection.count()),
+            "include": ["documents", "metadatas", "distances"],
+        }
+        if where is not None:
+            query_kwargs["where"] = where
+
+        results = self.collection.query(**query_kwargs)
 
         documents = []
-        for i, (text, meta, dist) in enumerate(zip(
-            results["documents"][0],
-            results["metadatas"][0],
-            results["distances"][0]
-        )):
+        docs_list = results["documents"][0] if results.get("documents") else []
+        metas_list = results["metadatas"][0] if results.get("metadatas") else []
+        dists_list = results["distances"][0] if results.get("distances") else []
+
+        for i, (text, meta, dist) in enumerate(zip(docs_list, metas_list, dists_list)):
             doc = Document(
                 page_content=text,
                 metadata={**meta, "similarity_score": round(1 - dist, 4), "rank": i + 1}
@@ -176,24 +213,59 @@ class EmbeddingStore:
         logger.info(f"Dense search returned {len(documents)} results")
         return documents
 
-    def get_all_documents(self) -> list[Document]:
-        """Retrieve all chunks — used by BM25 to build its index."""
+    def get_all_documents(self, metadata_filter: Optional[dict] = None) -> list[Document]:
+        """Retrieve stored chunks (optionally filtered) for BM25 indexing."""
         if self.collection.count() == 0:
             return []
-        results = self.collection.get(include=["documents", "metadatas"])
+        where = self._build_where(metadata_filter)
+        get_kwargs = {"include": ["documents", "metadatas"]}
+        if where is not None:
+            get_kwargs["where"] = where
+        results = self.collection.get(**get_kwargs)
         return [
-            Document(page_content=t, metadata=m)
-            for t, m in zip(results["documents"], results["metadatas"])
+            Document(page_content=t, metadata=dict(m))
+            for t, m in zip(results.get("documents") or [], results.get("metadatas") or [])
         ]
 
     def delete_collection(self):
         """Wipe all stored documents and start fresh."""
-        self.chroma_client.delete_collection(CHROMA_COLLECTION_NAME)
+        self.chroma_client.delete_collection(self._collection_name)
         self.collection = self.chroma_client.get_or_create_collection(
-            name=CHROMA_COLLECTION_NAME,
+            name=self._collection_name,
             metadata={"hnsw:space": "cosine"}
         )
         logger.warning("Collection wiped and recreated")
 
     def count(self) -> int:
         return self.collection.count()
+
+    def list_sources(self) -> list[dict]:
+        """Return unique ingested sources with chunk counts and metadata."""
+        if self.collection.count() == 0:
+            return []
+        results = self.collection.get(include=["metadatas"])
+        summary: dict[str, dict] = {}
+        for meta in results.get("metadatas") or []:
+            if not meta:
+                continue
+            source = str(meta.get("source", "unknown"))
+            if source not in summary:
+                summary[source] = {
+                    "source": source,
+                    "doc_id": meta.get("doc_id", ""),
+                    "source_type": meta.get("source_type", "unknown"),
+                    "file_ext": meta.get("file_ext", ""),
+                    "chunk_count": 0,
+                    "ingested_at": meta.get("ingested_at", ""),
+                }
+            summary[source]["chunk_count"] += 1
+        return sorted(summary.values(), key=lambda x: x["source"])
+
+    def delete_source(self, source_name: str) -> int:
+        """Delete all chunks belonging to a specific source."""
+        existing = self.collection.get(where={"source": source_name}, include=[])
+        ids = existing.get("ids") or []
+        if ids:
+            self.collection.delete(ids=ids)
+            logger.info(f"Deleted {len(ids)} chunks for source '{source_name}'")
+        return len(ids)

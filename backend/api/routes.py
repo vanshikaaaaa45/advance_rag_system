@@ -2,53 +2,101 @@
 routes.py — All API endpoints for the RAG system.
 """
 
-from fastapi import APIRouter, HTTPException, UploadFile, File
-from pydantic import BaseModel, Field
-from typing import Optional
-from loguru import logger
+import json
+from pathlib import Path
 import time
+from typing import Optional
 
-from backend.ingestion.pipeline import IngestionPipeline
-from backend.llm import generate_answer
+from fastapi import APIRouter, File, HTTPException, UploadFile
+from loguru import logger
+from pydantic import BaseModel, ConfigDict, Field
+
 from backend.agent.graph import get_graph
 from backend.agent.memory import memory
+from backend.agent.schemas import CitationItem
+from backend.config import ROOT_DIR
 from backend.evaluation.logger import query_logger
+from backend.evaluation.ragas_eval import (
+    DEFAULT_GOLDEN_DATASET_PATH,
+    load_saved_eval_report,
+    run_golden_evaluation,
+)
+from backend.evaluation.retrieval_benchmark import (
+    DEFAULT_DATASET_PATH,
+    load_saved_benchmark,
+    run_retrieval_benchmark,
+)
+from backend.evaluation.tracing import get_tracing_status
+from backend.ingestion.pipeline import IngestionPipeline
+from backend.llm import build_citations
+from backend.mcp_client import RAGMCPClient
+from backend.retrieval.pipeline import RetrievalMode, RetrievalPipeline
 
 router = APIRouter()
 
-_pipeline = IngestionPipeline()
+_pipeline: IngestionPipeline | None = None
+
+
+def get_pipeline() -> IngestionPipeline:
+    """Lazy-initialize the ingestion pipeline so app startup and tests stay fast."""
+    global _pipeline
+    if _pipeline is None:
+        _pipeline = IngestionPipeline()
+    return _pipeline
+
+
+_retrieval_pipeline: RetrievalPipeline | None = None
+
+
+def get_retrieval_pipeline() -> RetrievalPipeline:
+    """Lazy-initialize the configurable retrieval pipeline."""
+    global _retrieval_pipeline
+    if _retrieval_pipeline is None:
+        _retrieval_pipeline = RetrievalPipeline()
+    return _retrieval_pipeline
 
 
 # ── Pydantic Models ────────────────────────────────────────────────────────────
 
 class QueryRequest(BaseModel):
-    question: str = Field(..., description="The user's question", min_length=3)
-    session_id: Optional[str] = Field(None, description="For multi-turn conversations")
-    use_web_search: bool = Field(False, description="Allow agent to search the web")
-
-    class Config:
-        json_schema_extra = {
+    model_config = ConfigDict(
+        json_schema_extra={
             "example": {
                 "question": "What is RAG and how does it work?",
                 "session_id": "user-123",
-                "use_web_search": False
+                "use_web_search": False,
+                "retrieval_mode": "hybrid_rerank",
             }
         }
+    )
+
+    question: str = Field(..., description="The user's question", min_length=3)
+    session_id: Optional[str] = Field(None, description="For multi-turn conversations")
+    use_web_search: bool = Field(False, description="Allow agent to search the web")
+    retrieval_mode: RetrievalMode = Field("hybrid_rerank", description="Retrieval strategy")
+    source_type: Optional[str] = Field(None, description="Optional metadata filter by source_type")
+    source: Optional[str] = Field(None, description="Optional metadata filter by source name")
 
 
 class SourceDocument(BaseModel):
     content: str
     source: str
     page: Optional[int] = None
+    sheet_name: Optional[str] = None
+    section: Optional[str] = None
     score: float
 
 
 class QueryResponse(BaseModel):
     answer: str
     sources: list[SourceDocument]
+    citations: list[CitationItem] = Field(default_factory=list)
     session_id: str
+    route: str = "vectorstore"
+    is_grounded: bool = True
+    nodes_visited: list[str] = Field(default_factory=list)
     latency_ms: float
-    retrieval_scores: dict
+    retrieval_scores: dict = Field(default_factory=dict)
 
 
 class IngestRequest(BaseModel):
@@ -67,42 +115,88 @@ class MetricsResponse(BaseModel):
     avg_latency_ms: float
     avg_faithfulness: float
     avg_relevancy: float
+    avg_judge_score: float = 0.0
+    total_tokens: int = 0
+    total_estimated_cost_usd: float = 0.0
     top_sources: list[str]
+
+
+class RagasEvalRequest(BaseModel):
+    max_samples: int = Field(5, ge=1, le=50)
+    include_ragas: bool = True
+    dataset_path: Optional[str] = None
+
+
+class RetrieveRequest(BaseModel):
+    question: str = Field(..., min_length=2)
+    mode: RetrievalMode = "hybrid_rerank"
+    top_k: int = Field(5, ge=1, le=20)
+    source_type: Optional[str] = None
+    source: Optional[str] = None
+
+
+class RetrievalBenchmarkRequest(BaseModel):
+    top_k: int = Field(5, ge=1, le=20)
+    dataset_path: Optional[str] = None
 
 
 # ── Endpoints ──────────────────────────────────────────────────────────────────
 
 @router.post("/query", response_model=QueryResponse)
 async def query(request: QueryRequest):
-    """Main RAG query endpoint — runs the full agentic pipeline."""
+    """Main RAG query endpoint — runs the full stateful LangGraph pipeline."""
     start = time.time()
     logger.info(f"Query received: {request.question[:60]}...")
 
     try:
         session_id = request.session_id or f"session-{int(time.time())}"
+        metadata_filter = {}
+        if request.source_type:
+            metadata_filter["source_type"] = request.source_type
+        if request.source:
+            metadata_filter["source"] = request.source
 
+        chat_history = memory.get_context_string(session_id)
         graph = get_graph()
         initial_state = {
             "question": request.question,
             "session_id": session_id,
+            "chat_history": chat_history,
             "use_web_search": request.use_web_search,
+            "retrieval_mode": request.retrieval_mode,
+            "metadata_filter": metadata_filter or None,
             "route": "",
+            "route_reason": "",
+            "needs_hyde": True,
             "rewritten_query": "",
+            "tried_queries": [],
             "documents": [],
+            "citations": [],
             "answer": "",
             "rewrite_count": 0,
             "generation_count": 0,
             "needs_rewrite": False,
             "is_grounded": True,
+            "unsupported_claims": [],
+            "nodes_visited": [],
+            "step_timings_ms": {},
+            "retrieval_timings_ms": {},
         }
 
-        final_state = graph.invoke(initial_state)
+        final_state = graph.invoke(
+            initial_state,
+            config={"configurable": {"thread_id": session_id}},
+        )
 
         answer = final_state.get("answer", "No answer generated.")
         docs = final_state.get("documents", [])
+        raw_citations = final_state.get("citations") or build_citations(docs)
         latency_ms = (time.time() - start) * 1000
 
         memory.add_turn(session_id, request.question, answer)
+
+        token_usage = final_state.get("token_usage") or {}
+        sources_used = list({c["source"] for c in raw_citations if c.get("source")})
 
         query_logger.log_query(
             question=request.question,
@@ -111,26 +205,39 @@ async def query(request: QueryRequest):
             latency_ms=latency_ms,
             num_docs=len(docs),
             rewrite_count=final_state.get("rewrite_count", 0),
+            step_timings=final_state.get("step_timings_ms", {}),
+            prompt_tokens=int(token_usage.get("prompt_tokens", 0)),
+            completion_tokens=int(token_usage.get("completion_tokens", 0)),
+            total_tokens=int(token_usage.get("total_tokens", 0)),
+            estimated_cost_usd=float(token_usage.get("estimated_cost_usd", 0.0)),
+            sources_used=sources_used,
         )
 
         sources = [
             SourceDocument(
-                content=doc.page_content[:300],
-                source=doc.metadata.get("source", "Unknown"),
-                page=doc.metadata.get("page"),
-                score=doc.metadata.get("rerank_score", doc.metadata.get("rrf_score", 0.0))
+                content=c["snippet"],
+                source=c["source"],
+                page=c.get("page"),
+                sheet_name=c.get("sheet_name"),
+                section=c.get("section"),
+                score=c.get("score", 0.0),
             )
-            for doc in docs
+            for c in raw_citations
         ]
+        citations = [CitationItem.model_validate(c) for c in raw_citations]
 
         logger.info(f"Query answered in {latency_ms:.0f}ms")
 
         return QueryResponse(
             answer=answer,
             sources=sources,
+            citations=citations,
             session_id=session_id,
+            route=final_state.get("route", "vectorstore"),
+            is_grounded=final_state.get("is_grounded", True),
+            nodes_visited=final_state.get("nodes_visited", []),
             latency_ms=round(latency_ms, 2),
-            retrieval_scores={}
+            retrieval_scores=final_state.get("retrieval_timings_ms", {}),
         )
 
     except Exception as e:
@@ -142,7 +249,7 @@ async def query(request: QueryRequest):
 async def ingest_url(request: IngestRequest):
     """Ingest a URL or YouTube video into the vector store."""
     logger.info(f"Ingest URL request: {request.url}")
-    result = _pipeline.ingest_url(request.url)
+    result = get_pipeline().ingest_url(request.url)
     if not result["success"]:
         raise HTTPException(status_code=500, detail=result.get("error"))
     return IngestResponse(
@@ -154,12 +261,13 @@ async def ingest_url(request: IngestRequest):
 
 @router.post("/ingest/file", response_model=IngestResponse)
 async def ingest_file(file: UploadFile = File(...)):
-    """Upload and ingest a PDF or CSV file."""
+    """Upload and ingest a PDF, DOCX, TXT/MD, CSV, or Excel file."""
     logger.info(f"File upload: {file.filename} ({file.content_type})")
     file_bytes = await file.read()
-    result = _pipeline.ingest_file(file_bytes, file.filename or "upload")
+    result = get_pipeline().ingest_file(file_bytes, file.filename or "upload")
     if not result["success"]:
-        raise HTTPException(status_code=500, detail=result.get("error"))
+        status_code = 400 if "Unsupported file" in str(result.get("error", "")) else 500
+        raise HTTPException(status_code=status_code, detail=result.get("error"))
     return IngestResponse(
         chunks_created=result["chunks_created"],
         source=result["source"],
@@ -167,16 +275,66 @@ async def ingest_file(file: UploadFile = File(...)):
     )
 
 
+@router.get("/sources")
+async def list_sources():
+    """List all ingested sources and their chunk counts."""
+    return {"sources": get_pipeline().list_sources()}
+
+
+@router.delete("/sources/{source_name:path}")
+async def delete_source(source_name: str):
+    """Remove all chunks associated with a specific source."""
+    deleted = get_pipeline().delete_source(source_name)
+    if deleted == 0:
+        raise HTTPException(status_code=404, detail=f"Source '{source_name}' not found")
+    return {"source": source_name, "deleted_chunks": deleted}
+
+
 @router.get("/metrics", response_model=MetricsResponse)
 async def get_metrics():
-    """Basic metrics endpoint."""
+    """Aggregated system, RAGAS, token, and cost metrics."""
     summary = query_logger.get_summary_metrics()
     return MetricsResponse(
         total_queries=summary["total_queries"],
         avg_latency_ms=summary["avg_latency_ms"],
-        avg_faithfulness=0.0,
-        avg_relevancy=0.0,
-        top_sources=[]
+        avg_faithfulness=summary["avg_faithfulness"],
+        avg_relevancy=summary["avg_answer_relevancy"],
+        avg_judge_score=summary["avg_judge_score"],
+        total_tokens=summary["total_tokens"],
+        total_estimated_cost_usd=summary["total_estimated_cost_usd"],
+        top_sources=summary["top_sources"],
+    )
+
+
+@router.get("/tracing/status")
+async def tracing_status():
+    """Return active LangSmith / Langfuse observability configuration."""
+    return get_tracing_status()
+
+
+@router.get("/eval/ragas")
+async def get_ragas_report():
+    """Return the latest saved golden dataset RAGAS + LLM-as-a-judge evaluation report."""
+    report = load_saved_eval_report()
+    if report is None:
+        return {"message": "No golden evaluation run yet.", "samples": []}
+    return report
+
+
+@router.post("/eval/ragas")
+async def trigger_ragas_eval(request: RagasEvalRequest):
+    """Run RAGAS and LLM-as-a-judge evaluation on the golden dataset."""
+    dataset_file = Path(request.dataset_path) if request.dataset_path else DEFAULT_GOLDEN_DATASET_PATH
+    if not dataset_file.is_absolute():
+        dataset_file = ROOT_DIR / dataset_file
+    if not dataset_file.exists():
+        raise HTTPException(status_code=404, detail=f"Golden dataset not found: {dataset_file}")
+
+    return run_golden_evaluation(
+        dataset_path=dataset_file,
+        graph=get_graph(),
+        include_ragas=request.include_ragas,
+        max_samples=request.max_samples,
     )
 
 
@@ -192,9 +350,82 @@ async def get_latency_history():
     return query_logger.get_latency_history()
 
 
+@router.post("/retrieve")
+async def retrieve_documents(request: RetrieveRequest):
+    """Run configurable retrieval (dense, sparse, hybrid, hybrid_rerank) with optional metadata filtering."""
+    metadata_filter = {}
+    if request.source_type:
+        metadata_filter["source_type"] = request.source_type
+    if request.source:
+        metadata_filter["source"] = request.source
+
+    result = get_retrieval_pipeline().retrieve(
+        query=request.question,
+        mode=request.mode,
+        top_k=request.top_k,
+        metadata_filter=metadata_filter or None,
+    )
+    return {
+        "mode": result.mode,
+        "timings_ms": result.timings_ms,
+        "count": len(result.documents),
+        "documents": [
+            {
+                "content": doc.page_content,
+                "metadata": doc.metadata,
+            }
+            for doc in result.documents
+        ],
+    }
+
+
+@router.get("/eval/retrieval-benchmark")
+async def get_retrieval_benchmark():
+    """Return the latest saved retrieval comparison benchmark report."""
+    report = load_saved_benchmark()
+    if report is None:
+        return {"message": "No retrieval benchmark run yet.", "strategies": []}
+    return report
+
+
+@router.post("/eval/retrieval-benchmark")
+async def trigger_retrieval_benchmark(request: RetrievalBenchmarkRequest):
+    """Run side-by-side retrieval comparison benchmark (dense, sparse, hybrid, hybrid_rerank)."""
+    dataset_file = Path(request.dataset_path) if request.dataset_path else DEFAULT_DATASET_PATH
+    if not dataset_file.is_absolute():
+        dataset_file = ROOT_DIR / dataset_file
+    if not dataset_file.exists():
+        raise HTTPException(status_code=404, detail=f"Dataset not found: {dataset_file}")
+
+    dataset = json.loads(dataset_file.read_text())
+    return run_retrieval_benchmark(
+        dataset=dataset,
+        pipeline=get_retrieval_pipeline(),
+        top_k=request.top_k,
+    )
+
+
+@router.get("/mcp/tools")
+async def list_mcp_tools():
+    """Discover all tools exposed by the RAG MCP server."""
+    client = RAGMCPClient()
+    tools = await client.alist_tools()
+    return {
+        "count": len(tools),
+        "tools": [
+            {
+                "name": t.name,
+                "description": t.description,
+                "input_schema": t.input_schema,
+            }
+            for t in tools
+        ],
+    }
+
+
 @router.delete("/collection")
 async def reset_collection():
     """Wipe the vector store and start fresh."""
     logger.warning("Collection reset requested")
-    _pipeline.reset()
+    get_pipeline().reset()
     return {"message": "Collection wiped. All documents removed."}

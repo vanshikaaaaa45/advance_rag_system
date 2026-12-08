@@ -1,46 +1,24 @@
 """
 pipeline.py — Ingestion pipeline orchestrator.
-
-This is the glue that connects:
-  Loader → Chunker → Embedder
-
-SINGLE RESPONSIBILITY:
-Each component does one thing:
-- Loader: raw source → Documents
-- Chunker: Documents → smaller chunk Documents
-- Embedder: chunk Documents → vectors stored in ChromaDB
-
-This pipeline just calls them in order and handles errors.
-
-WHY A SEPARATE PIPELINE CLASS?
-So routes.py stays clean. Instead of:
-  docs = loader.load(...)
-  chunks = chunker.chunk(docs)
-  count = embedder.add_documents(chunks)
-  ...error handling...
-
-We just call:
-  result = pipeline.ingest_url(url)
 """
 
 from loguru import logger
-from typing import Union
 
-from backend.ingestion.loaders import MultiSourceLoader
 from backend.ingestion.chunker import DocumentChunker
 from backend.ingestion.embedder import EmbeddingStore
+from backend.ingestion.loaders import MultiSourceLoader
 
 
 class IngestionPipeline:
     """
     Orchestrates the full ingestion flow:
-    source → load → chunk → embed → store
+    source -> load -> chunk -> embed -> store
     """
 
-    def __init__(self):
+    def __init__(self, store: EmbeddingStore | None = None):
         self.loader = MultiSourceLoader()
         self.chunker = DocumentChunker()
-        self.store = EmbeddingStore()  # Singleton — reuses existing instance
+        self.store = store or EmbeddingStore()
 
     def ingest_url(self, url: str) -> dict:
         """Ingest a URL or YouTube video."""
@@ -52,6 +30,7 @@ class IngestionPipeline:
             return {
                 "success": True,
                 "source": url,
+                "source_type": docs[0].metadata.get("source_type", "url") if docs else "url",
                 "docs_loaded": len(docs),
                 "chunks_created": count,
             }
@@ -60,23 +39,31 @@ class IngestionPipeline:
             return {"success": False, "source": url, "error": str(e)}
 
     def ingest_file(self, file_bytes: bytes, filename: str) -> dict:
-        """Ingest an uploaded PDF or CSV file."""
+        """Ingest an uploaded PDF, DOCX, TXT/MD, CSV, or Excel file."""
         logger.info(f"Pipeline: ingesting file {filename}")
         try:
-            ext = filename.rsplit(".", 1)[-1].lower()
-            source_type = "pdf" if ext == "pdf" else "csv"
+            source_type = self.loader.detect_source_type(filename)
             docs = self.loader.load(file_bytes, source_type=source_type, filename=filename)
             chunks = self.chunker.chunk(docs)
             count = self.store.add_documents(chunks)
             return {
                 "success": True,
                 "source": filename,
+                "source_type": source_type,
                 "docs_loaded": len(docs),
                 "chunks_created": count,
             }
         except Exception as e:
             logger.error(f"Ingestion failed for {filename}: {e}")
             return {"success": False, "source": filename, "error": str(e)}
+
+    def list_sources(self) -> list[dict]:
+        """List all ingested sources with chunk counts and metadata."""
+        return self.store.list_sources()
+
+    def delete_source(self, source_name: str) -> int:
+        """Remove all chunks belonging to a source."""
+        return self.store.delete_source(source_name)
 
     def reset(self):
         """Wipe the vector store."""

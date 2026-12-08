@@ -1,0 +1,5 @@
+tier,rpm_limit,tpm_limit,max_context_chars,monthly_budget_usd,fallback_provider
+free,30,14400,6000,0,groq
+standard,120,100000,12000,25,groq
+enterprise,600,500000,24000,250,openai
+

@@ -1,174 +1,298 @@
 """
-evaluation/ragas_eval.py — RAGAs evaluation metrics.
-
-WHAT IS RAGAs?
-RAGAs (Retrieval Augmented Generation Assessment) is a framework
-for measuring the quality of RAG pipelines without human labels.
-
-It measures 4 key metrics:
-
-1. FAITHFULNESS (0 to 1)
-   "Is the answer factually consistent with the retrieved context?"
-   Low score = hallucination. The answer contains claims not in the docs.
-   
-   HOW: LLM breaks answer into statements → checks each against context
-   Example: Answer says "RAG was invented in 2020" but docs say 2021 → low score
-
-2. ANSWER RELEVANCY (0 to 1)
-   "Does the answer actually address the question asked?"
-   Low score = answer is on-topic but doesn't answer the specific question.
-   
-   HOW: LLM generates fake questions from the answer → checks if they
-   match the original question via embedding similarity
-
-3. CONTEXT PRECISION (0 to 1)
-   "Are the retrieved chunks actually useful for answering?"
-   Low score = retrieved noise — chunks that don't help answer the question.
-   
-   HOW: For each retrieved chunk, checks if it's relevant to the question
-
-4. CONTEXT RECALL (0 to 1)
-   "Did we retrieve all the information needed to answer?"
-   Low score = missing information — we needed more chunks.
-   Requires ground truth answers to compute.
-
-WHY THESE METRICS MATTER FOR YOUR RESUME:
-Most RAG projects just "work" — you ask questions and get answers.
-Having actual NUMBERS (faithfulness: 0.87, relevancy: 0.92) shows
-you care about quality and know how to measure it. This is what
-senior engineers and researchers do in production.
-
-FREE SETUP:
-RAGAs can use any LLM as the judge. We use Groq (free) instead of
-the default OpenAI, so evaluation costs nothing.
+evaluation/ragas_eval.py — RAGAS evaluation and structured LLM-as-a-judge scoring.
 """
 
-from ragas import evaluate
-from ragas.metrics import (
-    faithfulness,
-    answer_relevancy,
-    context_precision,
-)
-from ragas.llms import LangchainLLMWrapper
-from ragas.embeddings import LangchainEmbeddingsWrapper
+from datetime import datetime, timezone
+import json
+import math
+from pathlib import Path
+import statistics
+import time
+from typing import Optional
+
 from datasets import Dataset
 from langchain.schema import Document
+from langchain_core.output_parsers import StrOutputParser
+from langchain_core.prompts import ChatPromptTemplate
 from loguru import logger
-from typing import Optional
-import time
+from pydantic import BaseModel, Field
+from ragas import evaluate
+from ragas.embeddings import LangchainEmbeddingsWrapper
+from ragas.llms import LangchainLLMWrapper
+from ragas.metrics import (
+    answer_relevancy,
+    context_precision,
+    context_recall,
+    faithfulness,
+)
 
-from backend.llm import get_llm
+from backend.agent.nodes import _invoke_structured
+from backend.config import ROOT_DIR
 from backend.ingestion.embedder import EmbeddingStore
-from backend.config import EVAL_SAMPLE_SIZE
+from backend.llm import get_llm
+
+DEFAULT_GOLDEN_DATASET_PATH = ROOT_DIR / "data" / "eval_dataset.json"
+DEFAULT_EVAL_REPORT_PATH = ROOT_DIR / "logs" / "ragas_eval_report.json"
+
+
+class JudgeVerdict(BaseModel):
+    score: float = Field(..., ge=0.0, le=1.0, description="Overall quality score from 0.0 to 1.0")
+    correctness: bool = Field(..., description="Whether the answer aligns with ground_truth")
+    groundedness: bool = Field(..., description="Whether claims stay grounded in retrieved contexts")
+    reasoning: str = Field(default="", description="Short justification for the verdict")
+
+
+LLM_JUDGE_PROMPT = ChatPromptTemplate.from_template(
+    """You are an impartial LLM-as-a-judge evaluating a RAG system response.
+
+Question: {question}
+Ground Truth Reference: {ground_truth}
+Retrieved Contexts:
+{contexts}
+
+System Answer:
+{answer}
+
+Score from 0.0 to 1.0 on factual correctness vs Ground Truth and groundedness in Retrieved Contexts.
+Return JudgeVerdict JSON."""
+)
+
+
+def run_llm_judge(
+    question: str,
+    answer: str,
+    ground_truth: str,
+    contexts: list[str],
+    llm=None,
+) -> JudgeVerdict:
+    """Evaluate a single Q&A output with a structured LLM-as-a-judge verdict."""
+    active_llm = llm or get_llm(fast=True)
+    ctx_block = "\n---\n".join(c[:500] for c in contexts) if contexts else "None"
+
+    def _fallback(raw: str) -> JudgeVerdict:
+        lowered = raw.lower()
+        correct = "false" not in lowered
+        return JudgeVerdict(
+            score=0.8 if correct else 0.2,
+            correctness=correct,
+            groundedness=correct,
+            reasoning="Parsed from text fallback",
+        )
+
+    return _invoke_structured(
+        active_llm,
+        LLM_JUDGE_PROMPT,
+        {
+            "question": question,
+            "ground_truth": ground_truth,
+            "contexts": ctx_block,
+            "answer": answer,
+        },
+        JudgeVerdict,
+        _fallback,
+    )
 
 
 def run_ragas_evaluation(
     questions: list[str],
     answers: list[str],
     contexts: list[list[str]],
-    ground_truths: Optional[list[str]] = None
+    ground_truths: Optional[list[str]] = None,
+    llm=None,
+    store: Optional[EmbeddingStore] = None,
 ) -> dict:
-    """
-    Run RAGAs evaluation on a batch of Q&A pairs.
+    """Run RAGAS metrics (faithfulness, answer_relevancy, context_precision, optional context_recall)."""
+    logger.info(f"Running RAGAS evaluation on {len(questions)} samples...")
 
-    Args:
-        questions:     List of user questions
-        answers:       List of generated answers
-        contexts:      List of lists — retrieved chunks for each question
-        ground_truths: Optional list of correct answers (for context recall)
-
-    Returns:
-        Dict with metric scores and per-sample results
-
-    DATASET FORMAT:
-    RAGAs expects a HuggingFace Dataset with these columns:
-    - question: str
-    - answer: str
-    - contexts: list[str]
-    - ground_truth: str (optional)
-    """
-    logger.info(f"Running RAGAs evaluation on {len(questions)} samples...")
-
-    # Build the evaluation dataset
     eval_data = {
         "question": questions,
         "answer": answers,
         "contexts": contexts,
     }
-
     if ground_truths:
         eval_data["ground_truth"] = ground_truths
 
     dataset = Dataset.from_dict(eval_data)
 
-    # Use Groq as the judge LLM (free!)
-    # RAGAs uses an LLM to assess faithfulness and relevancy
     try:
-        llm = get_llm(fast=True)
-        ragas_llm = LangchainLLMWrapper(llm)
+        active_llm = llm or get_llm(fast=True)
+        ragas_llm = LangchainLLMWrapper(active_llm)
 
-        # Use our local embedding model for answer_relevancy metric
-        store = EmbeddingStore()
-        ragas_embeddings = LangchainEmbeddingsWrapper(store.embedding_model)
+        active_store = store or EmbeddingStore()
+        ragas_embeddings = LangchainEmbeddingsWrapper(active_store.embedding_model)
 
-        # Select metrics to compute
-        # context_recall requires ground_truth — skip if not provided
         metrics = [faithfulness, answer_relevancy, context_precision]
+        metric_names = ["faithfulness", "answer_relevancy", "context_precision"]
+        if ground_truths:
+            metrics.append(context_recall)
+            metric_names.append("context_recall")
 
         start = time.time()
-
         result = evaluate(
             dataset=dataset,
             metrics=metrics,
             llm=ragas_llm,
             embeddings=ragas_embeddings,
-            raise_exceptions=False,  # Don't crash on individual failures
+            raise_exceptions=False,
         )
-
         elapsed = time.time() - start
-        logger.info(f"RAGAs evaluation complete in {elapsed:.1f}s")
 
-        # Extract scores
-        scores = {}
         result_df = result.to_pandas()
+        scores: dict[str, float] = {}
+        for metric_name in metric_names:
+            if metric_name in result_df.columns:
+                val = float(result_df[metric_name].mean())
+                scores[metric_name] = round(val, 4) if not math.isnan(val) else 0.0
 
-        for metric in ["faithfulness", "answer_relevancy", "context_precision"]:
-            if metric in result_df.columns:
-                val = result_df[metric].mean()
-                scores[metric] = round(float(val), 4) if not __import__('math').isnan(val) else 0.0
-
-        logger.info(f"RAGAs scores: {scores}")
+        logger.info(f"RAGAS evaluation complete in {elapsed:.1f}s: {scores}")
         return {
             "success": True,
             "scores": scores,
             "num_samples": len(questions),
-            "elapsed_seconds": round(elapsed, 1),
-            "per_sample": result_df.to_dict(orient="records")
+            "elapsed_seconds": round(elapsed, 2),
+            "per_sample": result_df.to_dict(orient="records"),
         }
-
     except Exception as e:
-        logger.error(f"RAGAs evaluation failed: {e}")
+        logger.error(f"RAGAS evaluation failed: {e}")
         return {
             "success": False,
             "error": str(e),
             "scores": {},
-            "num_samples": len(questions)
+            "num_samples": len(questions),
         }
+
+
+def run_golden_evaluation(
+    dataset_path: Path = DEFAULT_GOLDEN_DATASET_PATH,
+    graph=None,
+    judge_llm=None,
+    include_ragas: bool = True,
+    max_samples: Optional[int] = None,
+    output_path: Optional[Path] = DEFAULT_EVAL_REPORT_PATH,
+) -> dict:
+    """
+    Evaluate the LangGraph RAG pipeline over the golden dataset using
+    LLM-as-a-judge and (optionally) RAGAS metrics.
+    """
+    from backend.agent.graph import get_graph
+
+    if not dataset_path.exists():
+        raise FileNotFoundError(f"Golden dataset not found: {dataset_path}")
+
+    dataset = json.loads(dataset_path.read_text())
+    if max_samples is not None:
+        dataset = dataset[:max_samples]
+
+    active_graph = graph or get_graph()
+    questions: list[str] = []
+    answers: list[str] = []
+    contexts: list[list[str]] = []
+    ground_truths: list[str] = []
+    judge_results: list[dict] = []
+
+    for item in dataset:
+        q = item["question"]
+        gt = item["ground_truth"]
+        state = {
+            "question": q,
+            "session_id": f"eval-{item.get('id', 'sample')}",
+            "chat_history": "",
+            "use_web_search": False,
+            "retrieval_mode": "hybrid_rerank",
+            "metadata_filter": None,
+            "route": "",
+            "route_reason": "",
+            "needs_hyde": True,
+            "rewritten_query": "",
+            "tried_queries": [],
+            "documents": [],
+            "citations": [],
+            "answer": "",
+            "rewrite_count": 0,
+            "generation_count": 0,
+            "needs_rewrite": False,
+            "is_grounded": True,
+            "unsupported_claims": [],
+            "nodes_visited": [],
+            "step_timings_ms": {},
+            "retrieval_timings_ms": {},
+            "discovered_tools": [],
+            "mcp_tool_calls": [],
+        }
+        final_state = active_graph.invoke(
+            state,
+            config={"configurable": {"thread_id": state["session_id"]}},
+        )
+        answer = final_state.get("answer", "")
+        docs = final_state.get("documents", [])
+        ctx_list = [d.page_content for d in docs]
+
+        verdict = run_llm_judge(
+            question=q,
+            answer=answer,
+            ground_truth=gt,
+            contexts=ctx_list,
+            llm=judge_llm,
+        )
+
+        questions.append(q)
+        answers.append(answer)
+        contexts.append(ctx_list)
+        ground_truths.append(gt)
+        judge_results.append(
+            {
+                "id": item.get("id", ""),
+                "question": q,
+                "score": verdict.score,
+                "correctness": verdict.correctness,
+                "groundedness": verdict.groundedness,
+                "reasoning": verdict.reasoning,
+            }
+        )
+
+    ragas_summary = (
+        run_ragas_evaluation(
+            questions=questions,
+            answers=answers,
+            contexts=contexts,
+            ground_truths=ground_truths,
+        )
+        if include_ragas
+        else {"success": True, "scores": {}, "num_samples": len(questions)}
+    )
+
+    avg_judge = round(statistics.mean(r["score"] for r in judge_results), 4) if judge_results else 0.0
+    report = {
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "num_samples": len(dataset),
+        "avg_judge_score": avg_judge,
+        "judge_pass_rate": round(
+            sum(1 for r in judge_results if r["correctness"] and r["groundedness"]) / max(len(judge_results), 1),
+            4,
+        ),
+        "ragas_scores": ragas_summary.get("scores", {}),
+        "ragas_success": ragas_summary.get("success", False),
+        "samples": judge_results,
+    }
+
+    if output_path is not None:
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_text(json.dumps(report, indent=2))
+        logger.info(f"Saved golden evaluation report to {output_path}")
+
+    return report
 
 
 def evaluate_single(
     question: str,
     answer: str,
-    context_docs: list[Document]
+    context_docs: list[Document],
 ) -> dict:
-    """
-    Evaluate a single Q&A pair.
-    Called after each query to build up running metrics.
-    """
     contexts = [[doc.page_content for doc in context_docs]]
+    return run_ragas_evaluation(questions=[question], answers=[answer], contexts=contexts)
 
-    return run_ragas_evaluation(
-        questions=[question],
-        answers=[answer],
-        contexts=contexts
-    )
+
+def load_saved_eval_report(output_path: Path = DEFAULT_EVAL_REPORT_PATH) -> Optional[dict]:
+    if not output_path.exists():
+        return None
+    return json.loads(output_path.read_text())

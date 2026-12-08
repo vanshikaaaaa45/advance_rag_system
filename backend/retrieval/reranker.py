@@ -34,6 +34,8 @@ MODEL: cross-encoder/ms-marco-MiniLM-L-6-v2
 - ~80MB, runs on CPU, free
 """
 
+import os
+
 from sentence_transformers import CrossEncoder
 from langchain.schema import Document
 from loguru import logger
@@ -60,12 +62,19 @@ class CrossEncoderReranker:
             return
 
         logger.info(f"Loading cross-encoder: {RERANKER_MODEL}")
-        # CrossEncoder from sentence-transformers
-        # Downloads ~80MB model on first run
-        self.model = CrossEncoder(
-            RERANKER_MODEL,
-            max_length=512  # Max tokens for (query + doc) combined
-        )
+        local_only = os.getenv("HF_HUB_OFFLINE") == "1"
+        try:
+            self.model = CrossEncoder(
+                RERANKER_MODEL,
+                max_length=512,
+                local_files_only=local_only,
+            )
+        except Exception:
+            self.model = CrossEncoder(
+                RERANKER_MODEL,
+                max_length=512,
+                local_files_only=True,
+            )
         self._initialized = True
         logger.info("Cross-encoder loaded")
 
@@ -85,26 +94,29 @@ class CrossEncoderReranker:
             return []
 
         if len(documents) == 1:
-            return documents
+            single = documents[0]
+            return [
+                Document(
+                    page_content=single.page_content,
+                    metadata={**single.metadata, "final_rank": 1},
+                )
+            ]
 
         logger.info(f"Reranking {len(documents)} documents...")
 
-        # Create (query, document_text) pairs for the cross-encoder
-        # The model scores each pair: how relevant is this doc to this query?
         pairs = [(query, doc.page_content) for doc in documents]
-
-        # Get relevance scores — higher = more relevant
-        # predict() runs the cross-encoder on all pairs (batched internally)
         scores = self.model.predict(pairs)
 
-        # Attach scores to documents
+        scored = []
         for doc, score in zip(documents, scores):
-            doc.metadata["rerank_score"] = round(float(score), 4)
+            scored.append(
+                Document(
+                    page_content=doc.page_content,
+                    metadata={**doc.metadata, "rerank_score": round(float(score), 4)},
+                )
+            )
 
-        # Sort by rerank score (highest = most relevant)
-        reranked = sorted(documents, key=lambda d: d.metadata["rerank_score"], reverse=True)
-
-        # Update final rank
+        reranked = sorted(scored, key=lambda d: d.metadata["rerank_score"], reverse=True)
         for i, doc in enumerate(reranked):
             doc.metadata["final_rank"] = i + 1
 

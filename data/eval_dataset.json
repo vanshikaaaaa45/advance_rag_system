@@ -1,0 +1,99 @@
+[
+  {
+    "id": "g01",
+    "category": "exact_code",
+    "question": "What happens when ERR_GW_504 occurs due to upstream latency exceeding 15000ms?",
+    "ground_truth": "The gateway triggers circuit-breaker failover to the secondary Groq llama-3.3-70b-versatile pool and logs a P99 latency alert.",
+    "expected_source": "incident_runbook.txt",
+    "expected_terms": ["ERR_GW_504", "circuit-breaker", "llama-3.3-70b-versatile"]
+  },
+  {
+    "id": "g02",
+    "category": "semantic",
+    "question": "How does dense vector search work and what embedding model does it use?",
+    "ground_truth": "Dense retrieval encodes text into 384-dimensional normalized vectors using sentence-transformers/all-MiniLM-L6-v2 to match conceptual similarity.",
+    "expected_source": "rag_architecture.md",
+    "expected_terms": ["384-dimensional", "all-MiniLM-L6-v2"]
+  },
+  {
+    "id": "g03",
+    "category": "exact_code",
+    "question": "Which error code and configuration constant illustrate BM25Okapi exact matching?",
+    "ground_truth": "BM25Okapi catches exact identifiers like ERR_QDRANT_409, ms-marco-MiniLM-L-6-v2, and RRF_K=60.",
+    "expected_source": "rag_architecture.md",
+    "expected_terms": ["ERR_QDRANT_409", "RRF_K=60"]
+  },
+  {
+    "id": "g04",
+    "category": "retrieval_architecture",
+    "question": "How does Reciprocal Rank Fusion combine dense and sparse results before reranking?",
+    "ground_truth": "Reciprocal Rank Fusion merges ranked lists using 1 / (k + rank) with k=60 to produce a top-15 candidate pool before cross-encoder reranking narrows to top-5.",
+    "expected_source": "rag_architecture.md",
+    "expected_terms": ["top-15", "cross-encoder", "top-5"]
+  },
+  {
+    "id": "g05",
+    "category": "troubleshooting",
+    "question": "How should ChromaDB ingestion lock contention be resolved without creating duplicate vectors?",
+    "ground_truth": "Verify only one worker process writes to the persistent directory and re-run ingestion using deterministic chunk_id hashes to avoid duplicate vectors.",
+    "expected_source": "incident_runbook.txt",
+    "expected_terms": ["lock contention", "deterministic chunk_id"]
+  },
+  {
+    "id": "g06",
+    "category": "security",
+    "question": "What security validations are required before sending prompts to an external LLM?",
+    "ground_truth": "Incoming prompts must pass regex PII redaction for email addresses and API tokens, and prompt-injection attempts must be rejected with HTTP 400.",
+    "expected_source": "incident_runbook.txt",
+    "expected_terms": ["PII redaction", "prompt-injection", "HTTP 400"]
+  },
+  {
+    "id": "g07",
+    "category": "tabular_csv",
+    "question": "What are the RPM and TPM limits for the standard API tier?",
+    "ground_truth": "The standard tier allows 120 requests per minute (rpm_limit) and 100000 tokens per minute (tpm_limit), with a monthly budget of 25 USD.",
+    "expected_source": "api_limits.csv",
+    "expected_terms": ["standard", "120", "100000"]
+  },
+  {
+    "id": "g08",
+    "category": "tabular_csv",
+    "question": "Which fallback provider and monthly budget are configured for the enterprise tier?",
+    "ground_truth": "The enterprise tier has a monthly budget of 250 USD, 600 RPM limit, and uses openai as its fallback provider.",
+    "expected_source": "api_limits.csv",
+    "expected_terms": ["enterprise", "250", "openai"]
+  },
+  {
+    "id": "g09",
+    "category": "tabular_csv",
+    "question": "What is the max_context_chars limit for the free tier?",
+    "ground_truth": "The free tier has max_context_chars set to 6000, 30 RPM, and 14400 TPM using groq as the fallback provider.",
+    "expected_source": "api_limits.csv",
+    "expected_terms": ["free", "6000", "14400"]
+  },
+  {
+    "id": "g10",
+    "category": "devops",
+    "question": "Which ports and persistent volumes are required for Docker Compose deployment?",
+    "ground_truth": "The FastAPI backend runs on port 8000 and the Streamlit frontend on port 8501, with persistent volumes mounted for chroma_db, data, and logs.",
+    "expected_source": "deployment_policy.md",
+    "expected_terms": ["8000", "8501", "chroma_db"]
+  },
+  {
+    "id": "g11",
+    "category": "ci_eval",
+    "question": "What minimum retrieval HitRate@5 threshold must pull requests satisfy in CI?",
+    "ground_truth": "Pull requests must pass automated pytest regression tests and keep retrieval HitRate@5 at or above 0.85 on the golden benchmark dataset.",
+    "expected_source": "deployment_policy.md",
+    "expected_terms": ["pytest", "0.85"]
+  },
+  {
+    "id": "g12",
+    "category": "observability",
+    "question": "Where are token counts and step latency logged for cost governance?",
+    "ground_truth": "All LLM calls must log prompt_tokens, completion_tokens, total_tokens, and step latency in logs/query_log.jsonl with optional LangSmith or Langfuse tracing.",
+    "expected_source": "deployment_policy.md",
+    "expected_terms": ["prompt_tokens", "query_log.jsonl", "Langfuse"]
+  }
+]
+
