@@ -94,7 +94,11 @@ class QueryResponse(BaseModel):
     session_id: str
     route: str = "vectorstore"
     is_grounded: bool = True
+    rewrite_count: int = 0
     nodes_visited: list[str] = Field(default_factory=list)
+    step_timings_ms: dict[str, float] = Field(default_factory=dict)
+    mcp_tool_calls: list[dict] = Field(default_factory=list)
+    token_usage: dict = Field(default_factory=dict)
     latency_ms: float
     retrieval_scores: dict = Field(default_factory=dict)
 
@@ -235,7 +239,11 @@ async def query(request: QueryRequest):
             session_id=session_id,
             route=final_state.get("route", "vectorstore"),
             is_grounded=final_state.get("is_grounded", True),
+            rewrite_count=final_state.get("rewrite_count", 0),
             nodes_visited=final_state.get("nodes_visited", []),
+            step_timings_ms=final_state.get("step_timings_ms", {}),
+            mcp_tool_calls=final_state.get("mcp_tool_calls", []),
+            token_usage=token_usage,
             latency_ms=round(latency_ms, 2),
             retrieval_scores=final_state.get("retrieval_timings_ms", {}),
         )
@@ -273,6 +281,37 @@ async def ingest_file(file: UploadFile = File(...)):
         source=result["source"],
         message=f"Ingested '{file.filename}' -> {result['chunks_created']} chunks stored."
     )
+
+
+@router.post("/ingest/files")
+async def ingest_files(files: list[UploadFile] = File(...)):
+    """Upload and ingest multiple files in a single batch request."""
+    pipeline = get_pipeline()
+    results = []
+    total_chunks = 0
+    succeeded = 0
+    for f in files:
+        file_bytes = await f.read()
+        res = pipeline.ingest_file(file_bytes, f.filename or "upload")
+        results.append(res)
+        if res.get("success"):
+            succeeded += 1
+            total_chunks += int(res.get("chunks_created", 0))
+    return {
+        "files_total": len(files),
+        "files_succeeded": succeeded,
+        "total_chunks_created": total_chunks,
+        "results": results,
+    }
+
+
+@router.post("/ingest/samples")
+async def ingest_sample_docs():
+    """Load the built-in multi-format sample docs (PDF, DOCX, XLSX, CSV, TXT, MD) into ChromaDB."""
+    result = get_pipeline().ingest_directory()
+    if not result.get("success"):
+        raise HTTPException(status_code=404, detail=result.get("error"))
+    return result
 
 
 @router.get("/sources")

@@ -18,3 +18,5 @@ pydantic==2.9.2
 python-dotenv==1.0.1
 loguru==0.7.2
 datasets==3.0.1
+ragas==0.1.21
+pandas>=2.0.0

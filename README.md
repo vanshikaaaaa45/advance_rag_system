@@ -1,5 +1,5 @@
 ---
-title: Advanced RAG System
+title: TraceRAG
 emoji: 🔍
 colorFrom: purple
 colorTo: blue
@@ -7,10 +7,12 @@ sdk: docker
 app_file: frontend/app_hf.py
 pinned: false
 license: mit
-short_description: Production RAG — hybrid retrieval, agents, observability
+short_description: TraceRAG — Hybrid Retrieval, LangGraph + MCP & RAGAS Eval
 ---
 
-A production-grade Retrieval-Augmented Generation pipeline with hybrid retrieval, agentic query routing, self-correcting loops, and a real-time observability dashboard. Built entirely with free, local tools — no paid APIs required beyond Groq's free tier.
+# TraceRAG — Agentic Knowledge, Hybrid Retrieval, MCP & Evaluation Platform
+
+A production-grade Retrieval-Augmented Generation platform combining multi-format ingestion (PDF, DOCX, TXT/MD, CSV, Excel, URL, YouTube), hybrid retrieval (Dense + BM25 + RRF + Cross-Encoder), a stateful LangGraph + MCP agent, and reproducible retrieval + RAGAS evaluation.
 
 **Live demo:** [https://huggingface.co/spaces/Vanshikkaaaaaa/advanced_rag]
 
@@ -95,9 +97,11 @@ LangGraph Agent
 ### 1. Clone and set up
 
 ```bash
-git clone https://github.com/yourusername/advanced-rag
-cd advanced-rag
-./setup.sh
+git clone https://github.com/vanshikaaaaa45/advance_rag_system.git
+cd advance_rag_system
+python3.11 -m venv venv
+./venv/bin/python -m pip install -r requirements.txt
+cp .env.example .env
 ```
 
 ### 2. Add your Groq key
@@ -107,12 +111,18 @@ Get a free key at [console.groq.com](https://console.groq.com) — no credit car
 ```bash
 # Edit .env
 GROQ_API_KEY=gsk_your_key_here
+GROQ_MODEL=openai/gpt-oss-120b
+GROQ_FAST_MODEL=openai/gpt-oss-20b
 ```
 
 ### 3. Run
 
 ```bash
-./run.sh
+# Terminal 1 — FastAPI Backend
+./venv/bin/python -m uvicorn backend.api.main:app --reload --port 8000
+
+# Terminal 2 — Streamlit UI
+./venv/bin/python -m streamlit run frontend/app.py
 ```
 
 - Chat UI: http://localhost:8501

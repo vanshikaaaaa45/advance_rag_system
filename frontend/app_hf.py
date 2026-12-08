@@ -1,62 +1,64 @@
 """
-frontend/app_hf.py — HuggingFace Spaces version of the app.
-
-KEY DIFFERENCE from app.py:
-On HF Spaces we can't run FastAPI separately.
-This version calls the RAG pipeline DIRECTLY from Streamlit,
-cutting out the HTTP layer entirely.
-
-GROQ API KEY on HF Spaces:
-Go to your Space → Settings → Repository secrets → Add GROQ_API_KEY
-HF Spaces injects it as an environment variable automatically.
+frontend/app_hf.py — HuggingFace Spaces standalone version of the Advanced RAG Platform.
 """
 
-import streamlit as st
+import json
 import os
 import sys
 import time
 
-# Ensure project root is in path
-sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
+import streamlit as st
 
-st.set_page_config(
-    page_title="Advanced RAG System",
-    page_icon="🔍",
-    layout="wide",
-    initial_sidebar_state="expanded"
+sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
+from frontend.ui_helpers import (  # noqa: E402
+    render_assistant_details,
+    render_benchmark_summary,
+    render_metrics_dashboard,
+    render_ragas_report,
+    render_retrieval_xray,
 )
 
-# ── Lazy load pipeline (cached so it only loads once) ─────────────────────────
+st.set_page_config(
+    page_title="TraceRAG — Agentic RAG & Eval Platform",
+    page_icon="🔍",
+    layout="wide",
+    initial_sidebar_state="expanded",
+)
+
+
 @st.cache_resource(show_spinner="Loading RAG pipeline... (first load takes ~30s)")
 def load_pipeline():
-    """
-    Load all pipeline components once and cache them.
-    st.cache_resource persists across reruns for the lifetime of the app.
-    This means models are loaded once, not on every user interaction.
-    """
-    from backend.ingestion.pipeline import IngestionPipeline
     from backend.agent.graph import get_graph
     from backend.agent.memory import memory
     from backend.evaluation.logger import query_logger
+    from backend.ingestion.pipeline import IngestionPipeline
+    from backend.mcp_client import RAGMCPClient
+    from backend.mcp_server import build_mcp_server
+    from backend.retrieval.pipeline import RetrievalPipeline
 
     pipeline = IngestionPipeline()
+    # Auto-seed built-in sample docs on cold HF Spaces boot if ChromaDB is empty
+    if pipeline.store.count() == 0:
+        pipeline.ingest_directory()
     graph = get_graph()
+    retrieval = RetrievalPipeline()
+    mcp_client = RAGMCPClient(in_process_server=build_mcp_server())
 
     return {
         "pipeline": pipeline,
         "graph": graph,
         "memory": memory,
         "logger": query_logger,
+        "retrieval": retrieval,
+        "mcp_client": mcp_client,
     }
 
 
-# ── Session state ─────────────────────────────────────────────────────────────
 if "messages" not in st.session_state:
     st.session_state.messages = []
 if "session_id" not in st.session_state:
     st.session_state.session_id = f"session-{int(time.time())}"
 
-# ── Load pipeline ─────────────────────────────────────────────────────────────
 try:
     components = load_pipeline()
     pipeline_ready = True
@@ -77,7 +79,9 @@ with st.sidebar:
                 try:
                     result = components["pipeline"].ingest_url(url_input)
                     if result["success"]:
-                        st.success(f"✅ Ingested {result['docs_loaded']} pages → {result['chunks_created']} chunks stored.")
+                        st.success(
+                            f"✅ Ingested {result['docs_loaded']} pages → {result['chunks_created']} chunks stored."
+                        )
                     else:
                         st.error(f"Failed: {result.get('error')}")
                 except Exception as e:
@@ -87,24 +91,61 @@ with st.sidebar:
 
     st.divider()
 
-    st.subheader("Upload a Document")
-    uploaded_file = st.file_uploader(
-        "Choose a file (PDF, DOCX, TXT, MD, CSV, Excel)",
+    st.subheader("Upload Documents")
+    uploaded_files = st.file_uploader(
+        "Choose files (PDF, DOCX, TXT, MD, CSV, Excel)",
         type=["pdf", "docx", "txt", "md", "csv", "xlsx", "xlsm"],
+        accept_multiple_files=True,
     )
-    if uploaded_file and st.button("Ingest File", use_container_width=True):
-        with st.spinner("Processing file..."):
-            try:
-                result = components["pipeline"].ingest_file(
-                    uploaded_file.getvalue(),
-                    uploaded_file.name
-                )
-                if result["success"]:
-                    st.success(f"✅ Ingested '{uploaded_file.name}' → {result['chunks_created']} chunks stored.")
-                else:
-                    st.error(f"Failed: {result.get('error')}")
-            except Exception as e:
-                st.error(f"Error: {e}")
+    if uploaded_files and st.button(f"Ingest {len(uploaded_files)} File(s)", use_container_width=True):
+        with st.spinner(f"Processing {len(uploaded_files)} file(s)..."):
+            total_chunks = 0
+            succeeded = 0
+            for uf in uploaded_files:
+                try:
+                    result = components["pipeline"].ingest_file(uf.getvalue(), uf.name)
+                    if result["success"]:
+                        succeeded += 1
+                        total_chunks += result["chunks_created"]
+                    else:
+                        st.error(f"Failed '{uf.name}': {result.get('error')}")
+                except Exception as e:
+                    st.error(f"Error '{uf.name}': {e}")
+            if succeeded > 0:
+                st.success(f"✅ Ingested {succeeded}/{len(uploaded_files)} file(s) → {total_chunks} chunks stored.")
+
+    st.divider()
+
+    st.subheader("Quick Demo Data")
+    if pipeline_ready and st.button("⚡ Load Sample Docs (PDF/DOCX/XLSX/CSV/MD)", use_container_width=True):
+        with st.spinner("Ingesting built-in multi-format sample docs..."):
+            d = components["pipeline"].ingest_directory()
+            if d.get("success"):
+                st.success(f"✅ Loaded {d['files_loaded']} files → {d['total_chunks_created']} chunks.")
+                st.rerun()
+            else:
+                st.error(d.get("error", "Failed to load sample docs"))
+
+    st.divider()
+
+    if pipeline_ready:
+        sources_list = components["pipeline"].list_sources()
+        total_chunks = sum(int(s.get("chunk_count", 0)) for s in sources_list)
+        with st.expander(f"🗂️ Indexed Sources ({len(sources_list)} files · {total_chunks} chunks)", expanded=False):
+            if not sources_list:
+                st.caption("No documents indexed yet.")
+            for s in sources_list:
+                c_name, c_del = st.columns([4, 1])
+                c_name.markdown(f"`{s['source']}` · {s.get('source_type', '')} ({s.get('chunk_count', 0)})")
+                if c_del.button("🗑️", key=f"hf_del_{s['source']}", help=f"Remove {s['source']}"):
+                    components["pipeline"].delete_source(s["source"])
+                    st.rerun()
+
+        mcp_tools = components["mcp_client"].list_tools()
+        with st.expander(f"🔌 MCP Tools ({len(mcp_tools)} Active)", expanded=False):
+            for tool in mcp_tools:
+                first_line = tool.description.strip().splitlines()[0] if tool.description else ""
+                st.markdown(f"- **`{tool.name}`**: {first_line}")
 
     st.divider()
 
@@ -122,33 +163,39 @@ with st.sidebar:
     use_web = st.toggle("Allow web search", value=False)
 
     if st.button("🗑️ Reset Knowledge Base", use_container_width=True):
-        if pipeline_ready:
+        st.subheader("Quick Demo Data")
+    if pipeline_ready and st.button("⚡ Load Sample Docs (PDF/DOCX/XLSX/CSV/MD)", use_container_width=True):
+        with st.spinner("Ingesting built-in multi-format sample docs..."):
+            d = components["pipeline"].ingest_directory()
+            if d.get("success"):
+                st.success(f"✅ Loaded {d['files_loaded']} files → {d['total_chunks_created']} chunks.")
+                st.rerun()
+            else:
+                st.error(d.get("error", "Failed to load sample docs"))
+
+    st.divider()
+
+    if pipeline_ready:
             components["pipeline"].reset()
             st.session_state.messages = []
             st.success("Knowledge base cleared!")
+            st.rerun()
 
 # ── Main area ─────────────────────────────────────────────────────────────────
-st.title("🔍 Advanced RAG System")
-st.caption("Hybrid retrieval · Agentic routing · Observability")
+st.title("🔍 TraceRAG")
+st.caption("Agentic Knowledge & Retrieval Eval Platform · Hybrid Search + LangGraph + MCP + RAGAS")
 
-chat_tab, benchmark_tab, metrics_tab = st.tabs(["💬 Chat", "🧪 Retrieval Benchmark", "📊 Metrics"])
+chat_tab, benchmark_tab, metrics_tab = st.tabs(
+    ["💬 Chat & Agent Trace", "🧪 Retrieval X-Ray & Eval", "📊 Observability & Cost"]
+)
 
 # ── Chat Tab ──────────────────────────────────────────────────────────────────
 with chat_tab:
-
     for msg in st.session_state.messages:
         with st.chat_message(msg["role"]):
             st.markdown(msg["content"])
-
-            if msg["role"] == "assistant" and msg.get("sources"):
-                with st.expander(f"📎 {len(msg['sources'])} sources", expanded=False):
-                    for i, src in enumerate(msg["sources"]):
-                        st.markdown(f"**Source {i+1}:** `{src['source']}`")
-                        st.markdown(f"> {src['content'][:300]}...")
-                        st.caption(f"Relevance score: {src['score']:.3f}")
-
-            if msg.get("latency_ms"):
-                st.caption(f"⚡ {msg['latency_ms']:.0f}ms")
+            if msg["role"] == "assistant":
+                render_assistant_details(msg)
 
     if prompt := st.chat_input("Ask a question about your documents..."):
         st.session_state.messages.append({"role": "user", "content": prompt})
@@ -156,11 +203,13 @@ with chat_tab:
             st.markdown(prompt)
 
         with st.chat_message("assistant"):
-            with st.spinner("Thinking..."):
+            with st.spinner("Running LangGraph + MCP agent..."):
                 if not pipeline_ready:
                     st.error("Pipeline not loaded. Check your GROQ_API_KEY secret.")
                 else:
                     try:
+                        from backend.llm import build_citations
+
                         start = time.time()
                         graph = components["graph"]
                         memory = components["memory"]
@@ -189,6 +238,9 @@ with chat_tab:
                             "nodes_visited": [],
                             "step_timings_ms": {},
                             "retrieval_timings_ms": {},
+                            "discovered_tools": [],
+                            "mcp_tool_calls": [],
+                            "token_usage": {},
                         }
 
                         final_state = graph.invoke(
@@ -199,15 +251,11 @@ with chat_tab:
                         answer = final_state.get("answer", "No answer generated.")
                         docs = final_state.get("documents", [])
                         latency_ms = (time.time() - start) * 1000
-
-                        memory.add_turn(st.session_state.session_id, prompt, answer)
-
-                        from backend.llm import build_citations
-
                         raw_citations = final_state.get("citations") or build_citations(docs)
                         token_usage = final_state.get("token_usage") or {}
                         sources_used = list({c["source"] for c in raw_citations if c.get("source")})
 
+                        memory.add_turn(st.session_state.session_id, prompt, answer)
                         logger.log_query(
                             question=prompt,
                             answer=answer,
@@ -227,49 +275,74 @@ with chat_tab:
                             {
                                 "content": c["snippet"],
                                 "source": c["source"],
+                                "page": c.get("page"),
+                                "sheet_name": c.get("sheet_name"),
+                                "section": c.get("section"),
                                 "score": float(c.get("score", 0.0)),
                             }
                             for c in raw_citations
                         ]
-
                         st.markdown(answer)
 
-                        if sources:
-                            with st.expander(f"📎 {len(sources)} sources"):
-                                for i, src in enumerate(sources):
-                                    st.markdown(f"**Source {i+1}:** `{src['source']}`")
-                                    st.markdown(f"> {src['content'][:300]}...")
-
-                        st.caption(f"⚡ {latency_ms:.0f}ms")
-
-                        st.session_state.messages.append({
+                        assistant_msg = {
                             "role": "assistant",
                             "content": answer,
                             "sources": sources,
-                            "latency_ms": latency_ms
-                        })
-
+                            "latency_ms": latency_ms,
+                            "route": final_state.get("route", "vectorstore"),
+                            "is_grounded": final_state.get("is_grounded", True),
+                            "rewrite_count": final_state.get("rewrite_count", 0),
+                            "nodes_visited": final_state.get("nodes_visited", []),
+                            "step_timings_ms": final_state.get("step_timings_ms", {}),
+                            "mcp_tool_calls": final_state.get("mcp_tool_calls", []),
+                            "token_usage": token_usage,
+                        }
+                        render_assistant_details(assistant_msg)
+                        st.session_state.messages.append(assistant_msg)
                     except Exception as e:
                         st.error(f"Error: {e}")
 
-# ── Retrieval Benchmark Tab ───────────────────────────────────────────────────
+# ── Retrieval X-Ray, Benchmark & RAGAS Eval Tab ──────────────────────────────
 with benchmark_tab:
-    st.subheader("Retrieval Strategy Comparison (Dense vs BM25 vs Hybrid vs Rerank)")
-    st.caption("Evaluates HitRate@K, MRR@K, Term Recall@K, and P50/P95 Latency on the same benchmark dataset.")
-
     if not pipeline_ready:
         st.warning("Pipeline not loaded.")
     else:
-        import json
-        import pandas as pd
+        from backend.evaluation.ragas_eval import (
+            DEFAULT_GOLDEN_DATASET_PATH,
+            load_saved_eval_report,
+            run_golden_evaluation,
+        )
         from backend.evaluation.retrieval_benchmark import (
             DEFAULT_DATASET_PATH,
             load_saved_benchmark,
             run_retrieval_benchmark,
         )
-        from backend.retrieval.pipeline import RetrievalPipeline
 
-        top_k_bench = st.number_input("Top-K", min_value=1, max_value=10, value=5)
+        st.subheader("1. Retrieval X-Ray (Compare Strategies on Any Query)")
+        xray_query = st.text_input(
+            "Test query for side-by-side retrieval inspection",
+            value="What does ERR_GW_504 trigger?",
+        )
+        xray_k = st.slider("Top-K results per strategy", min_value=1, max_value=5, value=3)
+        if st.button("🔍 Compare Dense vs BM25 vs Hybrid+Rerank"):
+            with st.spinner("Running 3-way retrieval comparison..."):
+                xray_results = {}
+                for mode in ("dense", "sparse", "hybrid_rerank"):
+                    res = components["retrieval"].retrieve(
+                        query=xray_query, mode=mode, top_k=int(xray_k)
+                    )
+                    xray_results[mode] = {
+                        "timings_ms": res.timings_ms,
+                        "documents": [
+                            {"content": d.page_content, "metadata": d.metadata}
+                            for d in res.documents
+                        ],
+                    }
+                render_retrieval_xray(xray_results)
+
+        st.divider()
+        st.subheader("2. 4-Strategy Golden Retrieval Benchmark")
+        top_k_bench = st.number_input("Benchmark Top-K", min_value=1, max_value=10, value=5)
         if st.button("▶️ Run Retrieval Benchmark", type="primary"):
             if not DEFAULT_DATASET_PATH.exists():
                 st.error(f"Dataset missing: {DEFAULT_DATASET_PATH}")
@@ -278,83 +351,45 @@ with benchmark_tab:
                     dataset = json.loads(DEFAULT_DATASET_PATH.read_text())
                     run_retrieval_benchmark(
                         dataset=dataset,
-                        pipeline=RetrievalPipeline(),
+                        pipeline=components["retrieval"],
                         top_k=int(top_k_bench),
                     )
                     st.success("Benchmark completed!")
 
         bench_data = load_saved_benchmark()
-        if bench_data and bench_data.get("strategies"):
-            df_bench = pd.DataFrame(bench_data["strategies"])
-            st.dataframe(df_bench, use_container_width=True)
-            st.bar_chart(df_bench.set_index("mode")[["hit_rate_at_k", "mrr_at_k", "term_recall_at_k"]])
-        else:
-            st.info("No benchmark results yet. Ingest sample docs and click 'Run Retrieval Benchmark'.")
+        render_benchmark_summary(bench_data or {"strategies": []})
 
-# ── Metrics Tab ───────────────────────────────────────────────────────────────
+        st.divider()
+        st.subheader("3. Golden Dataset RAGAS & LLM-as-a-Judge Evaluation")
+        ec1, ec2, ec3 = st.columns([1, 1, 2])
+        eval_samples = ec1.number_input("Samples to evaluate", min_value=1, max_value=12, value=3)
+        include_ragas = ec2.checkbox("Include RAGAS metrics", value=True)
+        if ec3.button("▶️ Run Golden Eval (RAGAS + Judge)"):
+            if not DEFAULT_GOLDEN_DATASET_PATH.exists():
+                st.error(f"Golden dataset missing: {DEFAULT_GOLDEN_DATASET_PATH}")
+            else:
+                with st.spinner("Evaluating golden dataset with LLM Judge & RAGAS..."):
+                    run_golden_evaluation(
+                        dataset_path=DEFAULT_GOLDEN_DATASET_PATH,
+                        graph=components["graph"],
+                        include_ragas=include_ragas,
+                        max_samples=int(eval_samples),
+                    )
+                    st.success("Golden evaluation completed!")
+
+        render_ragas_report(load_saved_eval_report() or {"samples": []})
+
+# ── Observability & Cost Tab ──────────────────────────────────────────────────
 with metrics_tab:
-    st.subheader("System Observability Dashboard")
-
+    st.subheader("System Observability, Step Latency & Token Cost")
     if st.button("🔄 Refresh metrics"):
         st.rerun()
 
     if not pipeline_ready:
         st.warning("Pipeline not loaded.")
     else:
+        from backend.evaluation.tracing import get_tracing_status
+
         m = components["logger"].get_summary_metrics()
-        total = m.get("total_queries", 0)
-
-        if total == 0:
-            st.info("No queries logged yet. Ask some questions in the Chat tab first!")
-        else:
-            col1, col2, col3, col4 = st.columns(4)
-            col1.metric("Total Queries", total)
-            col2.metric("Avg Latency", f"{m['avg_latency_ms']:.0f}ms")
-            col3.metric("P99 Latency", f"{m['p99_latency_ms']:.0f}ms")
-            col4.metric("Rewrite Rate", f"{m['rewrite_rate']*100:.0f}%")
-
-            col5, col6, col7, col8 = st.columns(4)
-            col5.metric("Total Tokens", m.get("total_tokens", 0))
-            col6.metric("Est. Cost (USD)", f"${m.get('total_estimated_cost_usd', 0.0):.4f}")
-            col7.metric("Avg Faithfulness", f"{m.get('avg_faithfulness', 0.0):.2f}")
-            col8.metric("Avg Relevancy", f"{m.get('avg_answer_relevancy', 0.0):.2f}")
-
-            st.divider()
-
-            col1, col2 = st.columns(2)
-            with col1:
-                st.subheader("Route Distribution")
-                routes = m.get("route_distribution", {})
-                for route, count in routes.items():
-                    pct = count / total * 100
-                    st.markdown(f"**{route}** — {count} queries ({pct:.0f}%)")
-                    st.progress(pct / 100)
-
-            with col2:
-                st.subheader("Latency Breakdown")
-                st.markdown(f"**Min:** {m['min_latency_ms']:.0f}ms")
-                st.markdown(f"**P50:** {m['p50_latency_ms']:.0f}ms")
-                st.markdown(f"**P99:** {m['p99_latency_ms']:.0f}ms")
-                st.markdown(f"**Max:** {m['max_latency_ms']:.0f}ms")
-
-            st.divider()
-
-            st.subheader("Latency Over Time")
-            lat_data = components["logger"].get_latency_history()
-            if lat_data:
-                import pandas as pd
-                df = pd.DataFrame(lat_data)
-                st.line_chart(df.set_index("index")["latency_ms"])
-
-            st.divider()
-
-            st.subheader("Recent Queries")
-            recent = m.get("recent_queries", [])
-            if recent:
-                import pandas as pd
-                df = pd.DataFrame([{
-                    "Question": q["question"][:60] + "...",
-                    "Route": q["route"],
-                    "Latency (ms)": q["latency_ms"],
-                } for q in reversed(recent)])
-                st.dataframe(df, use_container_width=True)
+        lat_data = components["logger"].get_latency_history()
+        render_metrics_dashboard(m, lat_data, get_tracing_status())

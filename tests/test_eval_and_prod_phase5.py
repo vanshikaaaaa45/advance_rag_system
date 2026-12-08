@@ -127,6 +127,7 @@ def test_query_logger_and_metrics_endpoint_not_hardcoded(tmp_path: Path, monkeyp
         latency_ms=120.5,
         num_docs=3,
         ragas_scores={"faithfulness": 0.91, "answer_relevancy": 0.88, "context_precision": 0.85},
+        step_timings={"route_query": 40.0, "retrieve": 60.0},
         prompt_tokens=250,
         completion_tokens=80,
         estimated_cost_usd=0.00012,
@@ -146,6 +147,9 @@ def test_query_logger_and_metrics_endpoint_not_hardcoded(tmp_path: Path, monkeyp
     assert body["avg_judge_score"] == 0.9
     assert body["total_tokens"] == 330
     assert body["top_sources"] == ["rag_architecture.md"]
+
+    detail = client.get("/api/v1/metrics/detail").json()
+    assert detail["avg_step_timings_ms"]["retrieve"] == 60.0
 
     tracing_res = client.get("/api/v1/tracing/status")
     assert tracing_res.status_code == 200

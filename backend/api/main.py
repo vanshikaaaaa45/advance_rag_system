@@ -39,9 +39,9 @@ logger.add(
 
 # ── Create FastAPI app ────────────────────────────────────────────────────────
 app = FastAPI(
-    title="Advanced RAG System",
-    description="Production-grade RAG with hybrid retrieval, agentic routing, and evaluation",
-    version="1.0.0",
+    title="TraceRAG",
+    description="Agentic Knowledge, Hybrid Retrieval, MCP & Evaluation Platform",
+    version="2.0.0",
     docs_url="/docs",   # Visit http://localhost:8000/docs to see all endpoints
 )
 

@@ -123,6 +123,17 @@ class QueryLogger:
         total_tokens = sum(int(r.get("total_tokens", 0)) for r in self._logs)
         total_cost = sum(float(r.get("estimated_cost_usd", 0.0)) for r in self._logs)
 
+        step_totals: dict[str, list[float]] = defaultdict(list)
+        for r in self._logs:
+            for step_name, ms in (r.get("step_timings") or {}).items():
+                if isinstance(ms, (int, float)):
+                    step_totals[step_name].append(float(ms))
+        avg_step_timings = {
+            step_name: round(statistics.mean(vals), 2)
+            for step_name, vals in step_totals.items()
+            if vals
+        }
+
         return {
             "total_queries": len(self._logs),
             "avg_latency_ms": round(statistics.mean(latencies), 1),
@@ -140,6 +151,7 @@ class QueryLogger:
             "total_tokens": total_tokens,
             "avg_tokens_per_query": round(total_tokens / len(self._logs), 1),
             "total_estimated_cost_usd": round(total_cost, 6),
+            "avg_step_timings_ms": avg_step_timings,
             "top_sources": [src for src, _ in source_counter.most_common(5)],
             "recent_queries": [
                 {
@@ -183,6 +195,7 @@ class QueryLogger:
             "total_tokens": 0,
             "avg_tokens_per_query": 0.0,
             "total_estimated_cost_usd": 0.0,
+            "avg_step_timings_ms": {},
             "top_sources": [],
             "recent_queries": [],
         }

@@ -71,6 +71,9 @@ def test_ingest_txt_sources_and_delete(monkeypatch):
         def delete_source(self, source_name):
             return self.store.delete_source(source_name)
 
+        def ingest_directory(self, directory=None):
+            return {"success": True, "files_loaded": 2, "total_chunks_created": 4, "results": []}
+
     monkeypatch.setattr(routes, "get_pipeline", lambda: FakePipeline())
     client = TestClient(app)
 
@@ -95,4 +98,20 @@ def test_ingest_txt_sources_and_delete(monkeypatch):
     deleted = client.delete("/api/v1/sources/notes.txt")
     assert deleted.status_code == 200
     assert deleted.json()["deleted_chunks"] == 1
+
+    batch = client.post(
+        "/api/v1/ingest/files",
+        files=[
+            ("files", ("doc1.txt", b"Batch document one with valid text content.", "text/plain")),
+            ("files", ("doc2.md", b"# Batch Two\nMarkdown document content for RAG.", "text/markdown")),
+        ],
+    )
+    assert batch.status_code == 200
+    assert batch.json()["files_total"] == 2
+    assert batch.json()["files_succeeded"] == 2
+    assert batch.json()["total_chunks_created"] == 2
+
+    samples = client.post("/api/v1/ingest/samples")
+    assert samples.status_code == 200
+    assert samples.json()["files_loaded"] == 2
 
