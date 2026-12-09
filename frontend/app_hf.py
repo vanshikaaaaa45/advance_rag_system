@@ -163,19 +163,7 @@ with st.sidebar:
     use_web = st.toggle("Allow web search", value=False)
 
     if st.button("🗑️ Reset Knowledge Base", use_container_width=True):
-        st.subheader("Quick Demo Data")
-    if pipeline_ready and st.button("⚡ Load Sample Docs (PDF/DOCX/XLSX/CSV/MD)", use_container_width=True):
-        with st.spinner("Ingesting built-in multi-format sample docs..."):
-            d = components["pipeline"].ingest_directory()
-            if d.get("success"):
-                st.success(f"✅ Loaded {d['files_loaded']} files → {d['total_chunks_created']} chunks.")
-                st.rerun()
-            else:
-                st.error(d.get("error", "Failed to load sample docs"))
-
-    st.divider()
-
-    if pipeline_ready:
+        if pipeline_ready:
             components["pipeline"].reset()
             st.session_state.messages = []
             st.success("Knowledge base cleared!")
