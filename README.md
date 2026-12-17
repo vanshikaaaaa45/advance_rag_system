@@ -88,19 +88,19 @@ LangGraph Agent
 
 Generated from `eval/results/results_table.md` (`eval/results/ablation_results.json`):
 
-# Evaluation Results (2026-12-17T08:58:18.349210+00:00)
+# Evaluation Results (2026-12-17T09:23:46.491512+00:00)
 
-- Corpus files loaded: 1 (http_status_codes_reference.csv)
-- Questions evaluated: 30 | Top-K: 5
+- Corpus files loaded: 6 (fastapi_security_docs.md, http_status_codes_reference.csv, hyde_paper_gao2023.pdf, rag_paper_lewis2020.pdf, rrf_paper_cormack2009.pdf, selfrag_paper_asai2023.pdf)
+- Questions evaluated: 59 | Top-K: 5
 
 ## Retrieval Ablation (with 95% Bootstrap CI)
 
 | Mode | Hit@K (95% CI) | Recall@K (95% CI) | MRR@K (95% CI) | nDCG@K (95% CI) | Avg Latency (ms) | P95 (ms) |
 | --- | --- | --- | --- | --- | --- | --- |
-| `dense` | 0.900 [0.750, 1.000] | 0.887 [0.738, 1.000] | 0.835 [0.670, 0.975] | 0.829 [0.671, 0.951] | 6.3 | 7.6 |
-| `sparse` | 1.000 [1.000, 1.000] | 0.892 [0.792, 0.975] | 0.887 [0.775, 0.975] | 0.912 [0.840, 0.974] | 0.3 | 0.4 |
-| `hybrid` | 0.950 [0.850, 1.000] | 0.938 [0.825, 1.000] | 0.917 [0.783, 1.000] | 0.912 [0.788, 0.990] | 6.5 | 7.3 |
-| `hybrid_rerank` | 1.000 [1.000, 1.000] | 1.000 [1.000, 1.000] | 0.975 [0.925, 1.000] | 0.969 [0.928, 0.997] | 50.3 | 52.3 |
+| `dense` | 0.878 [0.775, 0.959] | 0.774 [0.677, 0.862] | 0.682 [0.572, 0.785] | 0.717 [0.620, 0.805] | 12.3 | 12.8 |
+| `sparse` | 0.878 [0.775, 0.959] | 0.760 [0.658, 0.847] | 0.651 [0.541, 0.756] | 0.698 [0.602, 0.786] | 0.7 | 0.6 |
+| `hybrid` | 0.918 [0.837, 0.980] | 0.827 [0.745, 0.908] | 0.732 [0.637, 0.824] | 0.776 [0.693, 0.855] | 13.0 | 13.5 |
+| `hybrid_rerank` | 0.918 [0.837, 0.980] | 0.827 [0.745, 0.908] | 0.811 [0.713, 0.903] | 0.824 [0.733, 0.904] | 89.4 | 117.9 |
 
 ## Agentic Ablation (LLM-Judged)
 
@@ -139,7 +139,7 @@ python -m eval.run_ablation --top-k 5 --with-llm
 
 - **In-process conversation memory**: `ConversationMemory` (`backend/agent/memory.py`) is bounded (`MEMORY_MAX_SESSIONS=500`, `MEMORY_TTL_SECONDS=3600`) and **not durable** across server restarts or multiple worker processes.
 - **Web search**: Disabled by default (`WEB_SEARCH_PROVIDER=disabled`); requires setting `WEB_SEARCH_PROVIDER=tavily` (with `TAVILY_API_KEY`) or `serper` (with `SERPER_API_KEY`).
-- **Offline / Docker / RAGAS status**: Automated pytest suite (**57/57** tests) and offline retrieval ablation (30 executable questions on `http_status_codes_reference.csv`) pass. The full 7-document download, cross-family LLM-judged ablation (`--with-llm`), and Docker Compose runtime build are **NOT RUN** in the offline environment; RAGAS scoring is optional and not verified in CI.
+- **Offline / Docker / RAGAS status**: Automated pytest suite (**57/57** tests) and retrieval ablation (6 public documents, 59 questions) pass. The cross-family LLM-judged ablation (`--with-llm`, blocked by Groq free-tier 8k TPM / 100 RPD limits) and Docker Compose runtime build are **NOT RUN**; RAGAS scoring is optional and not verified in CI.
 
 ---
 
