@@ -172,11 +172,11 @@ def test_token_usage_and_cost_helpers():
 def test_docker_and_ci_files_exist():
     for rel in [
         "Dockerfile",
-        "Dockerfile.backend",
-        "Dockerfile.frontend",
         "docker-compose.yml",
+        "requirements.txt",
         ".dockerignore",
         ".github/workflows/ci.yml",
+        ".github/workflows/eval_nightly.yml",
     ]:
         assert Path(rel).exists(), f"Missing {rel}"
 

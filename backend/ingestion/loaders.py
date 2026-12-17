@@ -18,16 +18,22 @@ import re
 import tempfile
 from typing import Iterator, Union
 
+from bs4 import BeautifulSoup
 from docx import Document as DocxDocument
 from langchain.schema import Document
 from langchain_community.document_loaders import (
     CSVLoader,
     PyPDFLoader,
-    WebBaseLoader,
     YoutubeLoader,
 )
 from loguru import logger
 from openpyxl import load_workbook
+
+from urllib.parse import urlparse
+
+from backend.security import SSRFError, is_read_only_demo, safe_fetch_url, validate_safe_url
+
+_YOUTUBE_HOSTS = {"youtube.com", "www.youtube.com", "m.youtube.com", "youtu.be"}
 
 
 EXTENSION_TYPE_MAP: dict[str, str] = {
@@ -51,15 +57,15 @@ class MultiSourceLoader:
     def detect_source_type(source: str) -> str:
         """Detect source type from a filename, path, or URL."""
         source_lower = source.strip().lower()
-        if "youtube.com" in source_lower or "youtu.be" in source_lower:
-            return "youtube"
+        if source_lower.startswith(("http://", "https://")):
+            host = (urlparse(source_lower).hostname or "").rstrip(".")
+            if host in _YOUTUBE_HOSTS:
+                return "youtube"
+            return "url"
 
         ext = Path(source_lower).suffix
         if ext in EXTENSION_TYPE_MAP:
             return EXTENSION_TYPE_MAP[ext]
-
-        if source_lower.startswith(("http://", "https://")):
-            return "url"
 
         raise ValueError(
             f"Unsupported file or source type '{source}'. "
@@ -121,24 +127,36 @@ class MultiSourceLoader:
         return docs
 
     def _load_youtube(self, url: str) -> list[Document]:
-        logger.info(f"Loading YouTube transcript: {url}")
+        if is_read_only_demo():
+            raise SSRFError(
+                "YouTube ingestion is disabled in READ_ONLY_DEMO mode because "
+                "third-party transcript loaders do not use the SSRF-guarded HTTP transport."
+            )
+        parsed_host = (urlparse(url.strip().lower()).hostname or "").rstrip(".")
+        if parsed_host not in _YOUTUBE_HOSTS:
+            raise SSRFError(f"Blocked non-YouTube hostname for YouTube loader: {parsed_host}")
+        safe_url = validate_safe_url(url)
+        logger.info(f"Loading YouTube transcript: {safe_url}")
         loader = YoutubeLoader.from_youtube_url(
-            url,
+            safe_url,
             add_video_info=True,
             language=["en"],
         )
         docs = loader.load()
-        self._enrich_metadata(docs, url, "youtube")
+        self._enrich_metadata(docs, safe_url, "youtube")
         logger.info(f"YouTube: loaded {len(docs)} transcript chunks")
         return docs
 
     def _load_url(self, url: str) -> list[Document]:
-        logger.info(f"Loading URL: {url}")
-        loader = WebBaseLoader(web_paths=[url], bs_kwargs={"parse_only": None})
-        docs = loader.load()
-        for doc in docs:
-            doc.page_content = self._clean_text(doc.page_content)
-        self._enrich_metadata(docs, url, "url")
+        logger.info(f"Loading URL (SSRF-guarded): {url}")
+        final_url, body_bytes, _content_type = safe_fetch_url(url)
+        html_text = body_bytes.decode("utf-8", errors="replace")
+        soup = BeautifulSoup(html_text, "html.parser")
+        for tag in soup(["script", "style", "noscript"]):
+            tag.decompose()
+        cleaned = self._clean_text(soup.get_text(separator="\n"))
+        docs = [Document(page_content=cleaned, metadata={})] if cleaned else []
+        self._enrich_metadata(docs, final_url, "url")
         logger.info(f"URL: loaded {len(docs)} documents")
         return docs
 

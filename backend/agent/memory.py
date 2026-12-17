@@ -1,85 +1,86 @@
 """
-agent/memory.py — Conversation memory for multi-turn chat.
+agent/memory.py — Bounded, TTL-expiring in-process conversation memory.
 
-WHY DO WE NEED MEMORY?
-LLMs are stateless — each call is independent with no memory of prior turns.
-Without memory, this conversation breaks:
-
-User: "Who invented the transformer architecture?"
-Bot:  "Vaswani et al. in 2017."
-User: "How many parameters did it have?"
-Bot:  "How many parameters did WHAT have?" ← can't resolve "it"
-
-With memory, we inject chat history into each new query so the LLM
-can resolve references like "it", "they", "that approach", etc.
-
-APPROACH — ConversationBufferMemory:
-Simple: store all (user, assistant) pairs and prepend to each new query.
-Good for short conversations (< 10 turns).
-
-For production with long conversations:
-- ConversationSummaryMemory: summarizes old turns to save tokens
-- ConversationTokenBufferMemory: keeps last N tokens of history
-
-We keep it simple here — buffer memory is enough for demos and interviews.
-
-SESSION-BASED:
-Each user session gets its own memory store (keyed by session_id).
-Multiple users can chat simultaneously without their histories mixing.
+NOTE: This store is in-process only and is NOT durable across server restarts
+or multiple worker processes. For multi-worker durability, replace with Redis.
 """
 
-from collections import defaultdict
+from collections import OrderedDict
+import os
+import threading
+import time
 from loguru import logger
+
+DEFAULT_MEMORY_TTL_SECONDS = 3600
+DEFAULT_MAX_SESSIONS = 500
 
 
 class ConversationMemory:
     """
-    Simple in-memory conversation history store.
-
-    In production: use Redis or a database for persistence across restarts.
-    For this project: dict in memory is perfect.
+    In-memory conversation history store with per-session TTL and max-session LRU cap.
+    Not durable across restarts or multiple workers.
     """
 
-    def __init__(self):
-        # session_id → list of {"role": "user"/"assistant", "content": "..."}
-        self._histories: dict[str, list[dict]] = defaultdict(list)
+    def __init__(
+        self,
+        ttl_seconds: int | None = None,
+        max_sessions: int | None = None,
+    ):
+        self.ttl_seconds = (
+            ttl_seconds
+            if ttl_seconds is not None
+            else int(os.getenv("MEMORY_TTL_SECONDS", str(DEFAULT_MEMORY_TTL_SECONDS)))
+        )
+        self.max_sessions = (
+            max_sessions
+            if max_sessions is not None
+            else int(os.getenv("MEMORY_MAX_SESSIONS", str(DEFAULT_MAX_SESSIONS)))
+        )
+        self._histories: OrderedDict[str, tuple[float, list[dict]]] = OrderedDict()
+        self._lock = threading.Lock()
+
+    def _prune_locked(self, now: float) -> None:
+        expired = [sid for sid, (exp, _) in self._histories.items() if exp <= now]
+        for sid in expired:
+            del self._histories[sid]
+        while len(self._histories) > self.max_sessions:
+            self._histories.popitem(last=False)
 
     def add_turn(self, session_id: str, question: str, answer: str):
-        """Store a completed conversation turn."""
-        self._histories[session_id].append({
-            "role": "user",
-            "content": question
-        })
-        self._histories[session_id].append({
-            "role": "assistant",
-            "content": answer
-        })
+        """Store a completed conversation turn and refresh session TTL."""
+        now = time.time()
+        with self._lock:
+            self._prune_locked(now)
+            _, msgs = self._histories.get(session_id, (now + self.ttl_seconds, []))
+            msgs.append({"role": "user", "content": question})
+            msgs.append({"role": "assistant", "content": answer})
+            if len(msgs) > 20:
+                msgs = msgs[-20:]
+            self._histories[session_id] = (now + self.ttl_seconds, msgs)
+            self._histories.move_to_end(session_id)
+            count = len(msgs)
 
-        # Keep last 10 turns (20 messages) to avoid context overflow
-        if len(self._histories[session_id]) > 20:
-            self._histories[session_id] = self._histories[session_id][-20:]
-
-        logger.info(
-            f"Memory: session {session_id[:8]} now has "
-            f"{len(self._histories[session_id])} messages"
-        )
+        logger.info(f"Memory: session {session_id[:8]} now has {count} messages")
 
     def get_history(self, session_id: str) -> list[dict]:
-        """Get conversation history for a session."""
-        return self._histories.get(session_id, [])
+        """Get conversation history for a session (returns [] if expired or missing)."""
+        now = time.time()
+        with self._lock:
+            self._prune_locked(now)
+            entry = self._histories.get(session_id)
+            if entry is None:
+                return []
+            self._histories.move_to_end(session_id)
+            return list(entry[1])
 
     def get_context_string(self, session_id: str) -> str:
-        """
-        Format history as a string to inject into prompts.
-
-        Returns empty string if no history (first turn).
-        """
+        """Format history as a string to inject into prompts."""
         history = self.get_history(session_id)
         if not history:
             return ""
 
         lines = []
-        for msg in history[-6:]:  # Last 3 turns (6 messages)
+        for msg in history[-6:]:
             role = "Human" if msg["role"] == "user" else "Assistant"
             lines.append(f"{role}: {msg['content']}")
 
@@ -87,12 +88,16 @@ class ConversationMemory:
 
     def clear(self, session_id: str):
         """Clear history for a session."""
-        if session_id in self._histories:
-            del self._histories[session_id]
-            logger.info(f"Memory cleared for session {session_id[:8]}")
+        with self._lock:
+            if session_id in self._histories:
+                del self._histories[session_id]
+                logger.info(f"Memory cleared for session {session_id[:8]}")
 
     def get_all_sessions(self) -> list[str]:
-        return list(self._histories.keys())
+        now = time.time()
+        with self._lock:
+            self._prune_locked(now)
+            return list(self._histories.keys())
 
 
 # Singleton memory store shared across all requests

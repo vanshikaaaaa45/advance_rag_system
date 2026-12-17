@@ -47,6 +47,9 @@ def test_health_endpoint_loads_without_blocking():
 
 
 def test_ingest_txt_sources_and_delete(monkeypatch):
+    monkeypatch.setenv("ADMIN_API_KEY", "test-admin-key")
+    monkeypatch.setenv("READ_ONLY_DEMO", "false")
+    headers = {"X-API-Key": "test-admin-key"}
     fake_store = FakeStore()
 
     class FakePipeline:
@@ -79,6 +82,7 @@ def test_ingest_txt_sources_and_delete(monkeypatch):
 
     upload = client.post(
         "/api/v1/ingest/file",
+        headers=headers,
         files={"file": ("notes.txt", b"FastAPI and LangGraph power this RAG pipeline.", "text/plain")},
     )
     assert upload.status_code == 200
@@ -86,6 +90,7 @@ def test_ingest_txt_sources_and_delete(monkeypatch):
 
     bad_upload = client.post(
         "/api/v1/ingest/file",
+        headers=headers,
         files={"file": ("malware.exe", b"binary", "application/octet-stream")},
     )
     assert bad_upload.status_code == 400
@@ -95,12 +100,13 @@ def test_ingest_txt_sources_and_delete(monkeypatch):
     assert len(sources.json()["sources"]) == 1
     assert sources.json()["sources"][0]["source"] == "notes.txt"
 
-    deleted = client.delete("/api/v1/sources/notes.txt")
+    deleted = client.delete("/api/v1/sources/notes.txt", headers=headers)
     assert deleted.status_code == 200
     assert deleted.json()["deleted_chunks"] == 1
 
     batch = client.post(
         "/api/v1/ingest/files",
+        headers=headers,
         files=[
             ("files", ("doc1.txt", b"Batch document one with valid text content.", "text/plain")),
             ("files", ("doc2.md", b"# Batch Two\nMarkdown document content for RAG.", "text/markdown")),
@@ -111,7 +117,7 @@ def test_ingest_txt_sources_and_delete(monkeypatch):
     assert batch.json()["files_succeeded"] == 2
     assert batch.json()["total_chunks_created"] == 2
 
-    samples = client.post("/api/v1/ingest/samples")
+    samples = client.post("/api/v1/ingest/samples", headers=headers)
     assert samples.status_code == 200
     assert samples.json()["files_loaded"] == 2
 

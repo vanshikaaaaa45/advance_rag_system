@@ -10,6 +10,14 @@ import time
 import streamlit as st
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
+os.environ.setdefault("READ_ONLY_DEMO", "true")
+
+from backend.security import (  # noqa: E402
+    demo_session_manager,
+    is_read_only_demo,
+    sanitize_session_collection_name,
+    validate_upload_metadata,
+)
 from frontend.ui_helpers import (  # noqa: E402
     render_assistant_details,
     render_benchmark_summary,
@@ -66,9 +74,24 @@ except Exception as e:
     pipeline_ready = False
     st.error(f"Pipeline failed to load: {e}")
 
+def _get_upload_pipeline(base_pipeline):
+    """In READ_ONLY_DEMO mode, route uploads to a TTL-bounded per-session collection."""
+    if not is_read_only_demo():
+        return base_pipeline
+    from backend.ingestion.embedder import EmbeddingStore
+    from backend.ingestion.pipeline import IngestionPipeline
+
+    col_name = demo_session_manager.touch(st.session_state.session_id)
+    if hasattr(base_pipeline, "store") and hasattr(base_pipeline.store, "chroma_client"):
+        demo_session_manager.cleanup_expired(base_pipeline.store.chroma_client)
+    return IngestionPipeline(store=EmbeddingStore(collection_name=col_name))
+
+
 # ── Sidebar ───────────────────────────────────────────────────────────────────
 with st.sidebar:
     st.title("📚 Knowledge Base")
+    if is_read_only_demo():
+        st.info("Public Demo Mode: Sample corpus is read-only. Uploads are isolated to your session (1h TTL).")
     st.divider()
 
     st.subheader("Add a URL or YouTube video")
@@ -77,7 +100,8 @@ with st.sidebar:
         if url_input and pipeline_ready:
             with st.spinner("Ingesting..."):
                 try:
-                    result = components["pipeline"].ingest_url(url_input)
+                    target_pipeline = _get_upload_pipeline(components["pipeline"])
+                    result = target_pipeline.ingest_url(url_input)
                     if result["success"]:
                         st.success(
                             f"✅ Ingested {result['docs_loaded']} pages → {result['chunks_created']} chunks stored."
@@ -101,9 +125,12 @@ with st.sidebar:
         with st.spinner(f"Processing {len(uploaded_files)} file(s)..."):
             total_chunks = 0
             succeeded = 0
+            target_pipeline = _get_upload_pipeline(components["pipeline"])
             for uf in uploaded_files:
                 try:
-                    result = components["pipeline"].ingest_file(uf.getvalue(), uf.name)
+                    raw_bytes = uf.getvalue()
+                    validate_upload_metadata(uf.name, len(raw_bytes))
+                    result = target_pipeline.ingest_file(raw_bytes, uf.name)
                     if result["success"]:
                         succeeded += 1
                         total_chunks += result["chunks_created"]
@@ -116,17 +143,17 @@ with st.sidebar:
 
     st.divider()
 
-    st.subheader("Quick Demo Data")
-    if pipeline_ready and st.button("⚡ Load Sample Docs (PDF/DOCX/XLSX/CSV/MD)", use_container_width=True):
-        with st.spinner("Ingesting built-in multi-format sample docs..."):
-            d = components["pipeline"].ingest_directory()
-            if d.get("success"):
-                st.success(f"✅ Loaded {d['files_loaded']} files → {d['total_chunks_created']} chunks.")
-                st.rerun()
-            else:
-                st.error(d.get("error", "Failed to load sample docs"))
-
-    st.divider()
+    if not is_read_only_demo():
+        st.subheader("Quick Demo Data")
+        if pipeline_ready and st.button("⚡ Load Sample Docs (PDF/DOCX/XLSX/CSV/MD)", use_container_width=True):
+            with st.spinner("Ingesting built-in multi-format sample docs..."):
+                d = components["pipeline"].ingest_directory()
+                if d.get("success"):
+                    st.success(f"✅ Loaded {d['files_loaded']} files → {d['total_chunks_created']} chunks.")
+                    st.rerun()
+                else:
+                    st.error(d.get("error", "Failed to load sample docs"))
+        st.divider()
 
     if pipeline_ready:
         sources_list = components["pipeline"].list_sources()
@@ -135,11 +162,14 @@ with st.sidebar:
             if not sources_list:
                 st.caption("No documents indexed yet.")
             for s in sources_list:
-                c_name, c_del = st.columns([4, 1])
-                c_name.markdown(f"`{s['source']}` · {s.get('source_type', '')} ({s.get('chunk_count', 0)})")
-                if c_del.button("🗑️", key=f"hf_del_{s['source']}", help=f"Remove {s['source']}"):
-                    components["pipeline"].delete_source(s["source"])
-                    st.rerun()
+                if is_read_only_demo():
+                    st.markdown(f"`{s['source']}` · {s.get('source_type', '')} ({s.get('chunk_count', 0)}) [read-only]")
+                else:
+                    c_name, c_del = st.columns([4, 1])
+                    c_name.markdown(f"`{s['source']}` · {s.get('source_type', '')} ({s.get('chunk_count', 0)})")
+                    if c_del.button("🗑️", key=f"hf_del_{s['source']}", help=f"Remove {s['source']}"):
+                        components["pipeline"].delete_source(s["source"])
+                        st.rerun()
 
         mcp_tools = components["mcp_client"].list_tools()
         with st.expander(f"🔌 MCP Tools ({len(mcp_tools)} Active)", expanded=False):
@@ -162,7 +192,7 @@ with st.sidebar:
     )
     use_web = st.toggle("Allow web search", value=False)
 
-    if st.button("🗑️ Reset Knowledge Base", use_container_width=True):
+    if not is_read_only_demo() and st.button("🗑️ Reset Knowledge Base", use_container_width=True):
         if pipeline_ready:
             components["pipeline"].reset()
             st.session_state.messages = []
@@ -196,10 +226,19 @@ with chat_tab:
                     st.error("Pipeline not loaded. Check your GROQ_API_KEY secret.")
                 else:
                     try:
+                        from backend.agent.graph import build_rag_graph
+                        from backend.agent.nodes import AgentDependencies
                         from backend.llm import build_citations
+                        from backend.retrieval.session_pipeline import get_session_aware_retrieval
 
                         start = time.time()
-                        graph = components["graph"]
+                        if is_read_only_demo() and demo_session_manager.is_active(st.session_state.session_id):
+                            scoped_retrieval = get_session_aware_retrieval(
+                                components["retrieval"], st.session_state.session_id
+                            )
+                            graph = build_rag_graph(deps=AgentDependencies(retrieval_pipeline=scoped_retrieval))
+                        else:
+                            graph = components["graph"]
                         memory = components["memory"]
                         logger = components["logger"]
 

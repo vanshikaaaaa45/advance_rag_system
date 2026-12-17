@@ -21,31 +21,14 @@ MODEL_PRICING_PER_1M: dict[str, tuple[float, float]] = {
 
 
 def get_tracing_status() -> dict[str, Any]:
-    """Return active observability provider configuration without exposing secrets."""
+    """Return active LangSmith observability configuration without exposing secrets."""
     langsmith_enabled = os.getenv("LANGCHAIN_TRACING_V2", "false").lower() == "true" and bool(
         os.getenv("LANGCHAIN_API_KEY")
-    )
-    langfuse_enabled = bool(
-        os.getenv("LANGFUSE_PUBLIC_KEY") and os.getenv("LANGFUSE_SECRET_KEY")
     )
     return {
         "langsmith_enabled": langsmith_enabled,
         "langsmith_project": os.getenv("LANGCHAIN_PROJECT", "advanced-rag"),
-        "langfuse_enabled": langfuse_enabled,
     }
-
-
-def get_langchain_callbacks() -> list[Any]:
-    """Build optional Langfuse callback handlers when configured in environment."""
-    if not (os.getenv("LANGFUSE_PUBLIC_KEY") and os.getenv("LANGFUSE_SECRET_KEY")):
-        return []
-    try:
-        from langfuse.callback import CallbackHandler
-
-        return [CallbackHandler()]
-    except Exception as exc:
-        logger.debug(f"Langfuse callback unavailable: {exc}")
-        return []
 
 
 def estimate_tokens(text: str) -> int:

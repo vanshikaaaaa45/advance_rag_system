@@ -44,6 +44,7 @@ from backend.config import (
     EMBEDDING_MODEL,
     TOP_K_DENSE,
 )
+from backend.retrieval.index_lock import get_index_lock
 
 
 class EmbeddingStore:
@@ -55,7 +56,7 @@ class EmbeddingStore:
     _instance: Optional["EmbeddingStore"] = None
 
     def __new__(cls, persist_dir: Optional[Path] = None, collection_name: str = CHROMA_COLLECTION_NAME):
-        if persist_dir is not None:
+        if persist_dir is not None or collection_name != CHROMA_COLLECTION_NAME:
             instance = super().__new__(cls)
             instance._initialized = False
             return instance
@@ -146,12 +147,16 @@ class EmbeddingStore:
         # sentence-transformers processes in batches of 32
         embeddings = self.embedding_model.embed_documents(texts)
 
-        self.collection.upsert(
-            ids=ids,
-            documents=texts,
-            embeddings=embeddings,
-            metadatas=metadatas,
-        )
+        with get_index_lock():
+            self.collection.upsert(
+                ids=ids,
+                documents=texts,
+                embeddings=embeddings,
+                metadatas=metadatas,
+            )
+            from backend.retrieval.sparse import get_bm25_index
+
+            get_bm25_index(self._persist_dir, self._collection_name).add_documents(chunks)
 
         logger.info(
             f"Stored {len(chunks)} chunks. "
@@ -181,22 +186,23 @@ class EmbeddingStore:
         Semantic search: find K chunks most similar to the query.
         Supports optional metadata filtering (e.g. {"source_type": "pdf"}).
         """
-        if self.collection.count() == 0:
-            logger.warning("Collection empty — ingest documents first")
-            return []
+        with get_index_lock():
+            if self.collection.count() == 0:
+                logger.warning("Collection empty — ingest documents first")
+                return []
 
-        where = self._build_where(metadata_filter)
-        query_embedding = self.embedding_model.embed_query(query)
+            where = self._build_where(metadata_filter)
+            query_embedding = self.embedding_model.embed_query(query)
 
-        query_kwargs = {
-            "query_embeddings": [query_embedding],
-            "n_results": min(k, self.collection.count()),
-            "include": ["documents", "metadatas", "distances"],
-        }
-        if where is not None:
-            query_kwargs["where"] = where
+            query_kwargs = {
+                "query_embeddings": [query_embedding],
+                "n_results": min(k, self.collection.count()),
+                "include": ["documents", "metadatas", "distances"],
+            }
+            if where is not None:
+                query_kwargs["where"] = where
 
-        results = self.collection.query(**query_kwargs)
+            results = self.collection.query(**query_kwargs)
 
         documents = []
         docs_list = results["documents"][0] if results.get("documents") else []
@@ -229,12 +235,16 @@ class EmbeddingStore:
 
     def delete_collection(self):
         """Wipe all stored documents and start fresh."""
-        self.chroma_client.delete_collection(self._collection_name)
-        self.collection = self.chroma_client.get_or_create_collection(
-            name=self._collection_name,
-            metadata={"hnsw:space": "cosine"}
-        )
-        logger.warning("Collection wiped and recreated")
+        with get_index_lock():
+            self.chroma_client.delete_collection(self._collection_name)
+            self.collection = self.chroma_client.get_or_create_collection(
+                name=self._collection_name,
+                metadata={"hnsw:space": "cosine"}
+            )
+            from backend.retrieval.sparse import get_bm25_index
+
+            get_bm25_index(self._persist_dir, self._collection_name).reset()
+            logger.warning("Collection wiped and recreated")
 
     def count(self) -> int:
         return self.collection.count()
@@ -263,9 +273,13 @@ class EmbeddingStore:
 
     def delete_source(self, source_name: str) -> int:
         """Delete all chunks belonging to a specific source."""
-        existing = self.collection.get(where={"source": source_name}, include=[])
-        ids = existing.get("ids") or []
-        if ids:
-            self.collection.delete(ids=ids)
-            logger.info(f"Deleted {len(ids)} chunks for source '{source_name}'")
-        return len(ids)
+        with get_index_lock():
+            existing = self.collection.get(where={"source": source_name}, include=[])
+            ids = existing.get("ids") or []
+            if ids:
+                self.collection.delete(ids=ids)
+                from backend.retrieval.sparse import get_bm25_index
+
+                get_bm25_index(self._persist_dir, self._collection_name).delete_by_source(source_name)
+                logger.info(f"Deleted {len(ids)} chunks for source '{source_name}'")
+            return len(ids)

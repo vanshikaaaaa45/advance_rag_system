@@ -18,6 +18,7 @@ from langchain.schema import Document
 from backend.config import TOP_K_DENSE, TOP_K_FUSION, TOP_K_RERANK, TOP_K_SPARSE
 from backend.retrieval.dense import DenseRetriever
 from backend.retrieval.fusion import RRFFusion
+from backend.retrieval.index_lock import get_index_lock, get_index_version
 from backend.retrieval.reranker import CrossEncoderReranker
 from backend.retrieval.sparse import SparseRetriever
 
@@ -97,24 +98,30 @@ class RetrievalPipeline:
 
         if mode == "dense":
             t0 = time.perf_counter()
-            docs = self.dense.retrieve(query, k=top_k, metadata_filter=metadata_filter)
+            with get_index_lock():
+                timings["index_version"] = float(get_index_version())
+                docs = self.dense.retrieve(query, k=top_k, metadata_filter=metadata_filter)
             timings["dense_ms"] = round((time.perf_counter() - t0) * 1000, 2)
         elif mode == "sparse":
             t0 = time.perf_counter()
-            docs = self.sparse.retrieve(query, k=top_k, metadata_filter=metadata_filter)
+            with get_index_lock():
+                timings["index_version"] = float(get_index_version())
+                docs = self.sparse.retrieve(query, k=top_k, metadata_filter=metadata_filter)
             timings["sparse_ms"] = round((time.perf_counter() - t0) * 1000, 2)
         else:
-            t0 = time.perf_counter()
-            dense_docs = self.dense.retrieve(
-                query, k=max(TOP_K_DENSE, top_k), metadata_filter=metadata_filter
-            )
-            timings["dense_ms"] = round((time.perf_counter() - t0) * 1000, 2)
+            with get_index_lock():
+                timings["index_version"] = float(get_index_version())
+                t0 = time.perf_counter()
+                dense_docs = self.dense.retrieve(
+                    query, k=max(TOP_K_DENSE, top_k), metadata_filter=metadata_filter
+                )
+                timings["dense_ms"] = round((time.perf_counter() - t0) * 1000, 2)
 
-            t1 = time.perf_counter()
-            sparse_docs = self.sparse.retrieve(
-                query, k=max(TOP_K_SPARSE, top_k), metadata_filter=metadata_filter
-            )
-            timings["sparse_ms"] = round((time.perf_counter() - t1) * 1000, 2)
+                t1 = time.perf_counter()
+                sparse_docs = self.sparse.retrieve(
+                    query, k=max(TOP_K_SPARSE, top_k), metadata_filter=metadata_filter
+                )
+                timings["sparse_ms"] = round((time.perf_counter() - t1) * 1000, 2)
 
             t2 = time.perf_counter()
             fusion_pool = top_k if mode == "hybrid" else max(TOP_K_FUSION, top_k)

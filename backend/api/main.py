@@ -20,6 +20,7 @@ import sys
 
 from backend.api.routes import router
 from backend.config import LANGCHAIN_TRACING_V2, LANGCHAIN_PROJECT
+from backend.security import get_cors_origins
 
 # ── Configure logging ────────────────────────────────────────────────────────
 # loguru is a drop-in replacement for Python's built-in logging.
@@ -49,11 +50,12 @@ app = FastAPI(
 # CORS = Cross-Origin Resource Sharing.
 # Without this, your browser blocks requests from Streamlit (port 8501)
 # to FastAPI (port 8000) because they're on different ports = "different origins".
+cors_origins = get_cors_origins()
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],          # In production, lock this to your domain
-    allow_credentials=True,
-    allow_methods=["*"],
+    allow_origins=cors_origins,
+    allow_credentials="*" not in cors_origins,
+    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
     allow_headers=["*"],
 )
 

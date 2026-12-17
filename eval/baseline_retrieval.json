@@ -1,0 +1,16 @@
+{
+  "description": "Committed retrieval-only CI regression thresholds (no LLM key required).",
+  "top_k": 5,
+  "thresholds": {
+    "hybrid_rerank": {
+      "min_hit_at_k": 0.90,
+      "min_recall_at_k": 0.90,
+      "min_mrr_at_k": 0.85,
+      "min_ndcg_at_k": 0.85
+    },
+    "hybrid": {
+      "min_hit_at_k": 0.85,
+      "min_mrr_at_k": 0.80
+    }
+  }
+}

@@ -1,0 +1,163 @@
+{
+  "generated_at": "2026-12-17T08:58:18.349210+00:00",
+  "top_k": 5,
+  "corpus_files": [
+    "http_status_codes_reference.csv"
+  ],
+  "num_questions": 30,
+  "retrieval_ablation": [
+    {
+      "mode": "dense",
+      "top_k": 5,
+      "num_queries": 20,
+      "hit_at_k": {
+        "mean": 0.9,
+        "ci_low": 0.75,
+        "ci_high": 1.0,
+        "n": 20
+      },
+      "recall_at_k": {
+        "mean": 0.8875,
+        "ci_low": 0.7375,
+        "ci_high": 1.0,
+        "n": 20
+      },
+      "mrr_at_k": {
+        "mean": 0.835,
+        "ci_low": 0.67,
+        "ci_high": 0.975,
+        "n": 20
+      },
+      "ndcg_at_k": {
+        "mean": 0.8294,
+        "ci_low": 0.6711,
+        "ci_high": 0.9505,
+        "n": 20
+      },
+      "latency_ms": {
+        "avg": 6.31,
+        "p50": 5.98,
+        "p95": 7.57
+      },
+      "hit_by_category": {
+        "multi_hop": 1.0,
+        "table_csv": 0.8667
+      }
+    },
+    {
+      "mode": "sparse",
+      "top_k": 5,
+      "num_queries": 20,
+      "hit_at_k": {
+        "mean": 1.0,
+        "ci_low": 1.0,
+        "ci_high": 1.0,
+        "n": 20
+      },
+      "recall_at_k": {
+        "mean": 0.8917,
+        "ci_low": 0.7917,
+        "ci_high": 0.975,
+        "n": 20
+      },
+      "mrr_at_k": {
+        "mean": 0.8875,
+        "ci_low": 0.775,
+        "ci_high": 0.975,
+        "n": 20
+      },
+      "ndcg_at_k": {
+        "mean": 0.9118,
+        "ci_low": 0.8401,
+        "ci_high": 0.9735,
+        "n": 20
+      },
+      "latency_ms": {
+        "avg": 0.32,
+        "p50": 0.3,
+        "p95": 0.39
+      },
+      "hit_by_category": {
+        "multi_hop": 1.0,
+        "table_csv": 1.0
+      }
+    },
+    {
+      "mode": "hybrid",
+      "top_k": 5,
+      "num_queries": 20,
+      "hit_at_k": {
+        "mean": 0.95,
+        "ci_low": 0.85,
+        "ci_high": 1.0,
+        "n": 20
+      },
+      "recall_at_k": {
+        "mean": 0.9375,
+        "ci_low": 0.825,
+        "ci_high": 1.0,
+        "n": 20
+      },
+      "mrr_at_k": {
+        "mean": 0.9167,
+        "ci_low": 0.7833,
+        "ci_high": 1.0,
+        "n": 20
+      },
+      "ndcg_at_k": {
+        "mean": 0.9119,
+        "ci_low": 0.7876,
+        "ci_high": 0.9904,
+        "n": 20
+      },
+      "latency_ms": {
+        "avg": 6.46,
+        "p50": 6.24,
+        "p95": 7.32
+      },
+      "hit_by_category": {
+        "multi_hop": 1.0,
+        "table_csv": 0.9333
+      }
+    },
+    {
+      "mode": "hybrid_rerank",
+      "top_k": 5,
+      "num_queries": 20,
+      "hit_at_k": {
+        "mean": 1.0,
+        "ci_low": 1.0,
+        "ci_high": 1.0,
+        "n": 20
+      },
+      "recall_at_k": {
+        "mean": 1.0,
+        "ci_low": 1.0,
+        "ci_high": 1.0,
+        "n": 20
+      },
+      "mrr_at_k": {
+        "mean": 0.975,
+        "ci_low": 0.925,
+        "ci_high": 1.0,
+        "n": 20
+      },
+      "ndcg_at_k": {
+        "mean": 0.9687,
+        "ci_low": 0.9279,
+        "ci_high": 0.9968,
+        "n": 20
+      },
+      "latency_ms": {
+        "avg": 50.26,
+        "p50": 43.7,
+        "p95": 52.33
+      },
+      "hit_by_category": {
+        "multi_hop": 1.0,
+        "table_csv": 1.0
+      }
+    }
+  ],
+  "agent_ablation": null
+}

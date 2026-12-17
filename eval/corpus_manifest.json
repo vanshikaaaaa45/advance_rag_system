@@ -1,0 +1,62 @@
+{
+  "version": "1.0",
+  "description": "Public evaluation corpus for TraceRAG (7 real public papers, official docs, and RFC 9110 status table).",
+  "documents": [
+    {
+      "id": "rag_lewis_2020",
+      "filename": "rag_paper_lewis2020.pdf",
+      "title": "Retrieval-Augmented Generation for Knowledge-Intensive NLP Tasks",
+      "url": "https://arxiv.org/pdf/2005.11401.pdf",
+      "source_type": "pdf",
+      "license": "arXiv"
+    },
+    {
+      "id": "hyde_gao_2023",
+      "filename": "hyde_paper_gao2023.pdf",
+      "title": "Precise Zero-Shot Dense Retrieval without Relevance Labels (HyDE)",
+      "url": "https://arxiv.org/pdf/2212.10496.pdf",
+      "source_type": "pdf",
+      "license": "arXiv"
+    },
+    {
+      "id": "selfrag_asai_2023",
+      "filename": "selfrag_paper_asai2023.pdf",
+      "title": "Self-RAG: Learning to Retrieve, Generate, and Critique through Self-Reflection",
+      "url": "https://arxiv.org/pdf/2310.11511.pdf",
+      "source_type": "pdf",
+      "license": "arXiv"
+    },
+    {
+      "id": "rrf_cormack_2009",
+      "filename": "rrf_paper_cormack2009.pdf",
+      "title": "Reciprocal Rank Fusion Outperforms Condorcet and Individual Rank Learning Methods",
+      "url": "https://plg.uwaterloo.ca/~gvcormac/cormacksigir09-rrf.pdf",
+      "source_type": "pdf",
+      "license": "SIGIR / Public Academic"
+    },
+    {
+      "id": "fastapi_security",
+      "filename": "fastapi_security_docs.md",
+      "title": "FastAPI Security First Steps Documentation",
+      "url": "https://raw.githubusercontent.com/fastapi/fastapi/master/docs/en/docs/tutorial/security/first-steps.md",
+      "source_type": "txt",
+      "license": "MIT"
+    },
+    {
+      "id": "chromadb_collections",
+      "filename": "chromadb_collections_docs.md",
+      "title": "ChromaDB Collections Documentation",
+      "url": "https://raw.githubusercontent.com/chroma-core/chroma/main/docs/docs.trychroma.com/pages/guides/develop/collections.md",
+      "source_type": "txt",
+      "license": "Apache-2.0"
+    },
+    {
+      "id": "http_status_codes",
+      "filename": "http_status_codes_reference.csv",
+      "title": "RFC 9110 HTTP Status Codes Reference Table",
+      "url": "local://eval/http_status_codes_reference.csv",
+      "source_type": "csv",
+      "license": "Public Standard (RFC 9110)"
+    }
+  ]
+}

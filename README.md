@@ -7,34 +7,14 @@ sdk: docker
 app_file: frontend/app_hf.py
 pinned: false
 license: mit
-short_description: TraceRAG — Hybrid Retrieval, LangGraph + MCP & RAGAS Eval
+short_description: TraceRAG — Hybrid Retrieval, LangGraph + MCP & Eval
 ---
 
 # TraceRAG — Agentic Knowledge, Hybrid Retrieval, MCP & Evaluation Platform
 
-A production-grade Retrieval-Augmented Generation platform combining multi-format ingestion (PDF, DOCX, TXT/MD, CSV, Excel, URL, YouTube), hybrid retrieval (Dense + BM25 + RRF + Cross-Encoder), a stateful LangGraph + MCP agent, and reproducible retrieval + RAGAS evaluation.
+A Retrieval-Augmented Generation platform combining multi-format ingestion (PDF, DOCX, TXT/MD, CSV, Excel, URL, YouTube), hybrid retrieval (Dense + persisted incremental BM25 + RRF + Cross-Encoder), a stateful LangGraph + MCP agent, API security controls, and a reproducible retrieval + cross-family LLM evaluation suite.
 
-**Live demo:** [https://huggingface.co/spaces/Vanshikkaaaaaa/advanced_rag]
-
----
-
-## What makes this different from a basic RAG
-
-Most RAG tutorials build: PDF → embed → ask question → get answer.
-
-This system builds:
-
-| Feature             | Basic RAG          | This project                                       |
-| ------------------- | ------------------ | -------------------------------------------------- |
-| Retrieval           | Vector search only | Hybrid: dense + BM25 + RRF fusion                  |
-| Reranking           | None               | Cross-encoder (ms-marco-MiniLM)                    |
-| Query handling      | Fixed pipeline     | LangGraph agent with routing                       |
-| Query improvement   | None               | HyDE query rewriting                               |
-| Self-correction     | None               | Self-RAG loop (re-retrieves if quality is low)     |
-| Evaluation & CI       | None               | Golden dataset, RAGAS + LLM-as-judge, pytest CI    |
-| Protocol / Tools    | None               | MCP Python SDK server & LangGraph tool discovery   |
-| Observability       | None               | P50/P99 latency, tokens, cost, LangSmith/Langfuse  |
-| Sources             | Multiple formats   | PDF, DOCX, TXT/MD, CSV, Excel, URL, YouTube        |
+**Live demo:** [https://huggingface.co/spaces/Vanshikkaaaaaa/advanced_rag](https://huggingface.co/spaces/Vanshikkaaaaaa/advanced_rag)
 
 ---
 
@@ -51,7 +31,7 @@ LangGraph Agent
     │                    ┌─────────┴──────────┐
     │                    ▼                    ▼
     │             Dense retrieval      BM25 sparse
-    │          (sentence-transformers)  (rank-bm25)
+    │          (sentence-transformers)  (persisted inverted index)
     │                    └─────────┬──────────┘
     │                              ▼
     │                        RRF fusion
@@ -64,60 +44,113 @@ LangGraph Agent
     │                              │
     │                              ▼
     │                      LLM generation
-    │                    (Groq LLaMA 3.3 70B)
+    │                    (Groq / configurable)
     │                              │
     │                              ▼
     │                   Hallucination check
     │                              │
     └── Route: web search          ▼
-                             Response + citations
-                             + conversation memory
+        (optional provider)  Response + citations
+                             + TTL session memory
 ```
 
 ---
 
-## Tech stack (100% free)
+## Tech stack
 
-| Component     | Tool                                 | Why                                        |
+| Component     | Tool                                 | Role                                       |
 | ------------- | ------------------------------------ | ------------------------------------------ |
-| LLM inference | Groq free tier                       | LLaMA 3.3 70B at 500 tok/s, no credit card |
-| Embeddings    | sentence-transformers                | Local, free, 384-dim vectors               |
+| LLM inference | Groq API                             | Fast hosted inference (API key required)   |
+| Embeddings    | sentence-transformers                | Local `all-MiniLM-L6-v2` (384-dim vectors) |
 | Vector store  | ChromaDB                             | Persistent local vector DB                 |
-| Sparse search | rank-bm25                            | BM25Okapi keyword search                   |
-| Reranker      | cross-encoder/ms-marco-MiniLM-L-6-v2 | HuggingFace, local, free                   |
-| Orchestration | LangChain + LangGraph                | Chains + stateful agent graph              |
-| Backend       | FastAPI + uvicorn                    | Async REST API                             |
-| Frontend      | Streamlit                            | Python-native UI                           |
-| Hosting       | HuggingFace Spaces                   | Free deployment                            |
+| Sparse search | Persisted inverted-index BM25        | Incremental Okapi BM25 + atomic disk sync  |
+| Reranker      | cross-encoder/ms-marco-MiniLM-L-6-v2 | Local cross-encoder reranking              |
+| Orchestration | LangChain + LangGraph                | Stateful agent graph + MemorySaver         |
+| Protocol      | FastMCP (`mcp`)                      | Stdio & in-process knowledge tools         |
+| Backend       | FastAPI + uvicorn                    | REST API with auth, rate limit, SSRF guard |
+| Frontend      | Streamlit                            | Chat, Retrieval X-Ray & Metrics UI         |
+| Observability | LangSmith + `logs/query_log.jsonl`   | Tracing, P50/P99 latency, token/cost logs  |
+
+---
+
+## Security model
+
+- **Admin API key (`ADMIN_API_KEY`)**: Required via `X-API-Key` or `Authorization: Bearer` on all ingest (`/ingest/*`), delete (`/sources/*`, `/collection`), and eval (`/eval/*`) endpoints. Fails closed if `ADMIN_API_KEY` is unset.
+- **Public Demo Mode (`READ_ONLY_DEMO=true`)**: Default on HuggingFace Spaces. The shared sample corpus is read-only (destructive routes return `403`); user uploads are routed to TTL-bounded per-session collections (`demo_session_<id>`, 1h TTL), and queries merge the shared corpus with only the caller's own active session collection.
+- **Rate limiting & CORS**: `POST /api/v1/query` enforces a per-client sliding-window rate limit (`RATE_LIMIT_REQUESTS`, default `30` / `60s`, returning `429` with `Retry-After`). CORS origins are configured via `CORS_ORIGINS` (defaults to `localhost:8501`).
+- **Upload limits**: Enforces allowed extensions (`.pdf`, `.docx`, `.txt`, `.md`, `.markdown`, `.csv`, `.xlsx`, `.xlsm`), max file size (`MAX_UPLOAD_MB`, default `10`), and max batch count (`MAX_BATCH_FILES`, default `5`).
+- **SSRF guard**: URL ingestion allows `http`/`https` only, resolves DNS, blocks loopback/private/link-local/reserved IPs (including `169.254.169.254`), re-validates every redirect (max `3`), and caps response size (`5 MB`) and timeout (`10s`). YouTube URL ingestion is **disabled in `READ_ONLY_DEMO=true`** (fails closed with HTTP `400`) because the third-party `YoutubeLoader` does not use the SSRF-guarded HTTP transport for internal subrequests.
+- **Prompt injection defense**: Retrieved chunks are wrapped in `<untrusted_context>` and `<retrieved_document>` delimiters with explicit instructions treating document text as untrusted data only.
+
+---
+
+## Evaluation results
+
+Generated from `eval/results/results_table.md` (`eval/results/ablation_results.json`):
+
+# Evaluation Results (2026-12-17T08:58:18.349210+00:00)
+
+- Corpus files loaded: 1 (http_status_codes_reference.csv)
+- Questions evaluated: 30 | Top-K: 5
+
+## Retrieval Ablation (with 95% Bootstrap CI)
+
+| Mode | Hit@K (95% CI) | Recall@K (95% CI) | MRR@K (95% CI) | nDCG@K (95% CI) | Avg Latency (ms) | P95 (ms) |
+| --- | --- | --- | --- | --- | --- | --- |
+| `dense` | 0.900 [0.750, 1.000] | 0.887 [0.738, 1.000] | 0.835 [0.670, 0.975] | 0.829 [0.671, 0.951] | 6.3 | 7.6 |
+| `sparse` | 1.000 [1.000, 1.000] | 0.892 [0.792, 0.975] | 0.887 [0.775, 0.975] | 0.912 [0.840, 0.974] | 0.3 | 0.4 |
+| `hybrid` | 0.950 [0.850, 1.000] | 0.938 [0.825, 1.000] | 0.917 [0.783, 1.000] | 0.912 [0.788, 0.990] | 6.5 | 7.3 |
+| `hybrid_rerank` | 1.000 [1.000, 1.000] | 1.000 [1.000, 1.000] | 0.975 [0.925, 1.000] | 0.969 [0.928, 0.997] | 50.3 | 52.3 |
+
+## Agentic Ablation (LLM-Judged)
+
+Status: **NOT RUN** (no LLM API key / offline environment). Run with:
+```bash
+python -m eval.download_corpus && python -m eval.run_ablation --top-k 5 --with-llm
+```
+
+### BM25 50k-Chunk Scalability Benchmark
+
+Measured in `tests/test_engineering_gaps.py::test_bm25_50k_chunks_latency_comparison` over 50,000 synthetic chunks:
+- Rebuild `BM25Okapi` per query: **170.35 ms**
+- Persisted incremental inverted-index query: **0.06 ms** (**2,781x** speedup)
+
+---
+
+## How to reproduce the evaluation
+
+```bash
+# 1. Download the 7-document public evaluation corpus (arXiv papers, FastAPI/ChromaDB docs, RFC 9110 CSV)
+python -m eval.download_corpus
+
+# 2. Run retrieval-only ablation & CI regression gate (no LLM key required)
+python -m eval.run_ablation --top-k 5
+
+# 3. Run full agentic ablation with cross-family LLM judge (requires API keys)
+export GROQ_API_KEY=...
+export EVAL_JUDGE_PROVIDER=groq        # or openai / anthropic
+export EVAL_JUDGE_MODEL=llama-3.3-70b-versatile
+python -m eval.run_ablation --top-k 5 --with-llm
+```
+
+---
+
+## Known limitations
+
+- **In-process conversation memory**: `ConversationMemory` (`backend/agent/memory.py`) is bounded (`MEMORY_MAX_SESSIONS=500`, `MEMORY_TTL_SECONDS=3600`) and **not durable** across server restarts or multiple worker processes.
+- **Web search**: Disabled by default (`WEB_SEARCH_PROVIDER=disabled`); requires setting `WEB_SEARCH_PROVIDER=tavily` (with `TAVILY_API_KEY`) or `serper` (with `SERPER_API_KEY`).
+- **Offline / Docker / RAGAS status**: Automated pytest suite (**57/57** tests) and offline retrieval ablation (30 executable questions on `http_status_codes_reference.csv`) pass. The full 7-document download, cross-family LLM-judged ablation (`--with-llm`), and Docker Compose runtime build are **NOT RUN** in the offline environment; RAGAS scoring is optional and not verified in CI.
 
 ---
 
 ## Quick start
 
-### 1. Clone and set up
-
 ```bash
-git clone https://github.com/vanshikaaaaa45/advance_rag_system.git
-cd advance_rag_system
 python3.11 -m venv venv
 ./venv/bin/python -m pip install -r requirements.txt
 cp .env.example .env
-```
+# Set GROQ_API_KEY and ADMIN_API_KEY in .env
 
-### 2. Add your Groq key
-
-Get a free key at [console.groq.com](https://console.groq.com) — no credit card needed.
-
-```bash
-# Edit .env
-GROQ_API_KEY=gsk_your_key_here
-GROQ_MODEL=openai/gpt-oss-120b
-GROQ_FAST_MODEL=openai/gpt-oss-20b
-```
-
-### 3. Run
-
-```bash
 # Terminal 1 — FastAPI Backend
 ./venv/bin/python -m uvicorn backend.api.main:app --reload --port 8000
 
@@ -125,157 +158,17 @@ GROQ_FAST_MODEL=openai/gpt-oss-20b
 ./venv/bin/python -m streamlit run frontend/app.py
 ```
 
-- Chat UI: http://localhost:8501
-- API docs: http://localhost:8000/docs
-
----
-
-## Project structure
-
-```
-advanced-rag/
-├── backend/
-│   ├── api/
-│   │   ├── main.py          # FastAPI app, CORS, startup
-│   │   └── routes.py        # /query /ingest /metrics endpoints
-│   ├── ingestion/
-│   │   ├── loaders.py       # PDF, DOCX, TXT/MD, CSV, Excel, URL, YouTube loaders
-│   │   ├── chunker.py       # Recursive splitting + normalized metadata
-│   │   ├── embedder.py      # sentence-transformers + ChromaDB + source mgmt
-│   │   └── pipeline.py      # Ingestion orchestrator
-│   ├── retrieval/
-│   │   ├── dense.py         # Vector similarity search + metadata filtering
-│   │   ├── sparse.py        # BM25 keyword search (regex tokenizer + filtering)
-│   │   ├── fusion.py        # Reciprocal Rank Fusion (top-15 candidate pool)
-│   │   ├── reranker.py      # Cross-encoder reranking (narrows to top-5)
-│   │   └── pipeline.py      # Configurable 4-mode retrieval orchestrator
-│   ├── agent/
-│   │   ├── graph.py         # Stateful LangGraph workflow + MemorySaver
-│   │   ├── nodes.py         # Structured router, HyDE, batched grader, grounding check
-│   │   ├── schemas.py       # Pydantic v2 outputs (RouteDecision, BatchDocumentGrades, GroundingVerdict)
-│   │   └── memory.py        # Multi-turn conversation history injected into prompts
-│   ├── evaluation/
-│   │   ├── logger.py              # Query, token, cost, P50/P99 metrics
-│   │   ├── ragas_eval.py          # RAGAS + structured LLM-as-a-judge
-│   │   ├── retrieval_benchmark.py # 4-strategy retrieval comparison runner
-│   │   └── tracing.py             # LangSmith/Langfuse status & token helpers
-│   ├── mcp_server.py        # FastMCP stdio server (search, list_sources, chunks, metrics)
-│   ├── mcp_client.py        # MCP client wrapper (stdio + in-process sessions)
-│   ├── llm.py               # Groq/Ollama connector + budgeted context + citations
-│   └── config.py            # Central settings
-├── frontend/
-│   └── app.py               # Streamlit chat + metrics dashboard
-├── data/                    # Drop source documents here
-├── chroma_db/               # Persisted vector store
-├── setup.sh                 # First-time setup
-├── run.sh                   # Start both servers
-└── stop.sh                  # Stop all servers
-```
-
----
-
-## How the hybrid retrieval works
-
-A query goes through 4 stages before reaching the LLM:
-
-**1. HyDE rewriting** — instead of searching with the raw question, the agent generates a hypothetical answer first, then searches with that. The fake answer shares vocabulary with real answer chunks → better vector similarity.
-
-**2. Dense retrieval** — embeds the rewritten query and finds the top-10 most semantically similar chunks in ChromaDB.
-
-**3. BM25 sparse retrieval** — runs traditional keyword search across all stored chunks. Catches exact terms, acronyms, and proper nouns that semantic search misses.
-
-**4. RRF + reranking** — Reciprocal Rank Fusion merges both result lists by rank (scale-invariant). A cross-encoder then scores each (query, chunk) pair together for final relevance ordering.
-
----
-
-## How the self-RAG loop works
-
-After retrieving and reranking, the agent grades each chunk for relevance. If fewer than 2 chunks are relevant:
-
-1. The agent rewrites the query with a different HyDE hypothesis
-2. Re-runs the full retrieval pipeline
-3. Grades again
-
-This loops up to 2 times. If a good answer is generated, a separate hallucination check verifies all claims are grounded in the retrieved context before returning to the user.
-
----
-
-## Observability dashboard
-
-The Metrics tab shows:
-
-- **Total queries** and **avg/P50/P99 latency**
-- **Rewrite rate** — how often the self-RAG loop triggered
-- **Route distribution** — vectorstore vs direct vs web search
-- **Latency over time** chart
-- **Recent queries** table with per-query timing
-
-Metrics persist across restarts in `logs/query_log.jsonl`.
-
----
-
-## Configuration
-
-All settings in `backend/config.py`:
-
-```python
-GROQ_MODEL = "llama-3.3-70b-versatile"   # LLM for generation
-EMBEDDING_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
-CHUNK_SIZE = 512        # Characters per chunk
-CHUNK_OVERLAP = 64      # Overlap between chunks
-TOP_K_DENSE = 10        # Dense retrieval results
-TOP_K_SPARSE = 10       # BM25 results
-TOP_K_RERANK = 5        # Final chunks after reranking
-RRF_K = 60              # RRF constant
-```
-
----
-
-## Running fully offline (no Groq)
-
-Install Ollama and pull a model:
+### Docker Compose (multi-stage `Dockerfile` + single `requirements.txt`)
 
 ```bash
-curl -fsSL https://ollama.ai/install.sh | sh
-ollama pull llama3.1
-```
-
-Then in `backend/config.py`:
-
-```python
-LLM_PROVIDER = "ollama"
-```
-
-No internet connection required for any component.
-
----
-
-## Running with Docker Compose
-
-```bash
-cp .env.example .env
-# Add GROQ_API_KEY in .env
 docker compose up --build
 ```
 
-- Chat + Eval UI: http://localhost:8501
-- FastAPI Docs: http://localhost:8000/docs
+- Chat + Eval UI: `http://localhost:8501`
+- FastAPI Docs: `http://localhost:8000/docs`
 
-## Running Tests & Retrieval Benchmarks
+### Running Tests
 
 ```bash
-# Full automated pytest suite (ingestion, retrieval, LangGraph, MCP, eval gates)
 python -m pytest -v tests/
-
-# 4-strategy retrieval benchmark over sample corpus
-python -m backend.evaluation.retrieval_benchmark --sample --top-k 2
 ```
-
----
-
-## Requirements
-
-- Python 3.11
-- ~2GB disk (models cached in `~/.cache/huggingface/`)
-- 8GB RAM recommended
-- Groq API key (free) or Ollama for fully local inference

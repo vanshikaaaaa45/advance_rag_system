@@ -1,0 +1,20 @@
+status_code,reason_phrase,category,retryable,rfc_section,description
+200,OK,2xx_Success,false,15.3.1,The request has succeeded.
+201,Created,2xx_Success,false,15.3.2,The request has been fulfilled and has resulted in one or more new resources being created.
+204,No Content,2xx_Success,false,15.3.5,The server has successfully fulfilled the request and there is no additional content to send in the response payload body.
+301,Moved Permanently,3xx_Redirection,false,15.4.2,The target resource has been assigned a new permanent URI and future references should use one of the enclosed URIs.
+302,Found,3xx_Redirection,false,15.4.3,The target resource resides temporarily under a different URI.
+307,Temporary Redirect,3xx_Redirection,false,15.4.8,The target resource resides temporarily under a different URI and the user agent must not change the request method.
+308,Permanent Redirect,3xx_Redirection,false,15.4.9,The target resource has been assigned a new permanent URI and the user agent must not change the request method.
+400,Bad Request,4xx_Client_Error,false,15.5.1,The server cannot or will not process the request due to something that is perceived to be a client error.
+401,Unauthorized,4xx_Client_Error,false,15.5.2,The request has not been applied because it lacks valid authentication credentials for the target resource.
+403,Forbidden,4xx_Client_Error,false,15.5.4,The server understood the request but refuses to authorize it.
+404,Not Found,4xx_Client_Error,false,15.5.5,The origin server did not find a current representation for the target resource or is not willing to disclose that one exists.
+408,Request Timeout,4xx_Client_Error,true,15.5.9,The server did not receive a complete request message within the time that it was prepared to wait.
+409,Conflict,4xx_Client_Error,false,15.5.10,The request could not be completed due to a conflict with the current state of the target resource.
+413,Content Too Large,4xx_Client_Error,false,15.5.14,The server is refusing to process a request because the request content is larger than the server is willing or able to process.
+429,Too Many Requests,4xx_Client_Error,true,RFC6585,The user has sent too many requests in a given amount of time (rate limiting).
+500,Internal Server Error,5xx_Server_Error,true,15.6.1,The server encountered an unexpected condition that prevented it from fulfilling the request.
+502,Bad Gateway,5xx_Server_Error,true,15.6.3,The server while acting as a gateway or proxy received an invalid response from an inbound server.
+503,Service Unavailable,5xx_Server_Error,true,15.6.4,The server is currently unable to handle the request due to a temporary overload or scheduled maintenance.
+504,Gateway Timeout,5xx_Server_Error,true,15.6.5,The server while acting as a gateway or proxy did not receive a timely response from an upstream server.

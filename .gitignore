@@ -22,3 +22,10 @@ logs/
 .vscode/
 .idea/
 *.DS_Store
+
+# Downloaded external eval corpus (keep http_status_codes_reference.csv for offline CI)
+eval/corpus/*.pdf
+eval/corpus/*.md
+
+# Keep local docs/ untracked (excluded from GitHub & HF Space)
+docs/
